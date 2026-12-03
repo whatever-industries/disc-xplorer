@@ -1,30 +1,30 @@
 {
-  "tag": "b777",
-  "automaticRelease": "2.1.11",
+  "tag": "b778",
+  "automaticRelease": "2.1.12",
   "assets": {
     "macos-arm64": {
-      "name": "redumper-b777-macos-arm64.zip",
-      "sha256": "8f3d4470f8acebcb7c2116ec34c69ecbf67cecf0a3ffaccf0d39346e685d4d18"
+      "name": "redumper-b778-macos-arm64.zip",
+      "sha256": "5a0d6f23c2d58c23018718c2d6a087e8be6471ae38f5d1f60941169415aebba1"
     },
     "macos-x64": {
-      "name": "redumper-b777-macos-x64.zip",
-      "sha256": "8ed76feece0f783eb62091dfccc957d7110c341681c94554a22ebcc3b3d37af7"
+      "name": "redumper-b778-macos-x64.zip",
+      "sha256": "6f75dbf073d7551f60659818baf4c7f90b423c16bc8e8a3eb559ebe28531ca93"
     },
     "windows-x64": {
-      "name": "redumper-b777-windows-x64.zip",
-      "sha256": "f654c95313a4ae96004053d724af33558bf1d449e3c5ab3f4446111f4d1af966"
+      "name": "redumper-b778-windows-x64.zip",
+      "sha256": "0c691ce8bcc794a3c1c04d936e8b3a5db55446bc0348a18644c442e44f3f8291"
     },
     "windows-arm64": {
-      "name": "redumper-b777-windows-arm64.zip",
-      "sha256": "6b5dcd8a7a5be633ce59a780a482833a0d16fcd92147c7c0fde2639c13ff4727"
+      "name": "redumper-b778-windows-arm64.zip",
+      "sha256": "1e13de6e689cfc7781719e102cee23f7a889905166c57fe1ac2c6c6718ba6c8e"
     },
     "linux-x64": {
-      "name": "redumper-b777-linux-x64.zip",
-      "sha256": "2528cd63be35ad5d384946e7794e24a017ce424a25e7550bc83c380c5d1f75aa"
+      "name": "redumper-b778-linux-x64.zip",
+      "sha256": "2d74c73dee67c8337031feaa47354d8b1782eacbf9ee6c71bac321e505b5f5f7"
     },
     "linux-arm64": {
-      "name": "redumper-b777-linux-arm64.zip",
-      "sha256": "fbb8edce7ccd81073f6b43432694d49f7acd181033e3acc03fe372f11b233c31"
+      "name": "redumper-b778-linux-arm64.zip",
+      "sha256": "352fb20f281b3e40c0ca791ab966107461f2c1259498eed3fc2945a12c11e209"
     }
   }
 }
