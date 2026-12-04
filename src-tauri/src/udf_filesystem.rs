@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use crate::DiscEntry;
+use iso9660::{DirectoryEntry, ISO9660};
 
 const SECTOR_RAW: u64 = 2352;
 const SECTOR_LOGICAL: u64 = 2048;
@@ -26,6 +27,7 @@ pub struct UdfFs {
     track_offset: u64,
     user_data_offset: u64,
     partition_start: u64,
+    partition_blocks: u64,
     pub volume_name: String,
     pub udf_version: String,
     root_icb_lbn: u32,
@@ -133,6 +135,7 @@ impl UdfFs {
             track_offset,
             user_data_offset,
             partition_start: 0,
+            partition_blocks: 0,
             volume_name: String::new(),
             udf_version: "UDF".to_string(),
             root_icb_lbn: 0,
@@ -463,6 +466,7 @@ impl UdfFs {
                 TAG_PD => {
                     // PartitionStartingLocation at offset 188 (ECMA-167 3/10.5)
                     part_start = Some(le32(&sec, 188) as u64);
+                    self.partition_blocks = le32(&sec, 192) as u64;
                 }
                 TAG_LVD => {
                     // LogicalVolumeIdentifier: 128-byte dstring at offset 84
@@ -720,6 +724,49 @@ impl UdfFs {
         crate::entry_tools::write_to_path(dest_path, |out| self.copy_file_to(file_path, out))
     }
 
+    // Some DVD-ROM bridge discs store the full byte count in a single UDF
+    // short allocation descriptor, overwriting the extent-type bits. Only
+    // recover when the ISO 9660 entry independently describes the same file
+    // at the same location and length. Ordinary sparse extents keep their
+    // normal meaning, and either view can still expose files unique to it.
+    fn oversized_bridge_extent(&self, path: &str, fe: &[u8; 2048], part_ref: u16) -> Option<(u64, u64)> {
+        if self.track_offset != 0 || self.user_data_offset != 0 || part_ref != 0
+            || self.meta_part_ref != u16::MAX || self.vat_part_ref != u16::MAX || fe[27] != 5
+        {
+            return None;
+        }
+        let (flags, size, ea_offset, ad_offset, base) = Self::fe_layout(fe);
+        if flags & 7 != 0 || le32(fe, ad_offset) != 8 || !(0x4000_0000..0x8000_0000).contains(&size) {
+            return None;
+        }
+        let start = base.checked_add(le32(fe, ea_offset) as usize)?;
+        let descriptor = fe.get(start..start.checked_add(8)?)?;
+        if u64::from(le32(descriptor, 0)) != size {
+            return None;
+        }
+        let lbn = u64::from(le32(descriptor, 4));
+        if lbn + size.div_ceil(SECTOR_LOGICAL) > self.partition_blocks {
+            return None;
+        }
+        let lba = self.partition_start + lbn;
+        let offset = lba * SECTOR_LOGICAL;
+        if offset + size > self.file.metadata().ok()?.len() {
+            return None;
+        }
+
+        let iso = ISO9660::new(self.file.try_clone().ok()?).ok()?;
+        let entry = iso.open(path).ok()??;
+        let header = entry.header();
+        if !matches!(&entry, DirectoryEntry::File(_)) || header.file_flags.bits() & 0x80 != 0
+            || header.extended_attribute_record_length != 0 || header.file_unit_size != 0
+            || header.interleave_gap_size != 0 || u64::from(header.extent_loc) != lba
+            || u64::from(header.extent_length) != size
+        {
+            return None;
+        }
+        Some((offset, size))
+    }
+
     pub(crate) fn copy_file_to(&mut self, file_path: &str, dest: &mut dyn Write) -> Result<(), String> {
         let (lbn, part_ref) = self.resolve(file_path)?;
         let fe = self.read_sector_for_part(lbn as u64, part_ref)?;
@@ -728,6 +775,14 @@ impl UdfFs {
             return Err(format!("UDF: '{file_path}' is not a file entry"));
         }
 
+        if let Some((offset, size)) = self.oversized_bridge_extent(file_path, &fe, part_ref) {
+            self.file.seek(SeekFrom::Start(offset)).map_err(|e| format!("UDF seek: {e}"))?;
+            let copied = io::copy(&mut (&mut self.file).take(size), dest).map_err(|e| format!("UDF copy: {e}"))?;
+            if copied != size {
+                return Err(format!("UDF: image ended after {copied} of {size} file bytes"));
+            }
+            return Ok(());
+        }
         self.copy_alloc_to_file(&fe, part_ref, dest)
     }
 
@@ -737,6 +792,7 @@ impl UdfFs {
 mod tests {
     use super::*;
     use crate::audio_export::TempDir;
+    use std::fs::OpenOptions;
 
     const BLOCK_SIZE: usize = SECTOR_LOGICAL as usize;
     const PARTITION_START: usize = 270;
@@ -775,6 +831,7 @@ mod tests {
         blocks[256][20..24].copy_from_slice(&257u32.to_le_bytes());
         blocks[257][0..2].copy_from_slice(&TAG_PD.to_le_bytes());
         blocks[257][188..192].copy_from_slice(&(PARTITION_START as u32).to_le_bytes());
+        blocks[257][192..196].copy_from_slice(&7u32.to_le_bytes());
         blocks[258][0..2].copy_from_slice(&TAG_LVD.to_le_bytes());
         blocks[259][0..2].copy_from_slice(&TAG_TERM.to_le_bytes());
         blocks[PARTITION_START][0..2].copy_from_slice(&TAG_FSD.to_le_bytes());
@@ -795,6 +852,7 @@ mod tests {
         let entry = &mut blocks[PARTITION_START + 2];
         let (tag, ad_start) = if long { (TAG_EXT_FILE_ENTRY, 216) } else { (TAG_FILE_ENTRY, 176) };
         entry[0..2].copy_from_slice(&tag.to_le_bytes());
+        entry[27] = 5;
         entry[34] = u8::from(long);
         entry[56..64].copy_from_slice(&file_size.to_le_bytes());
         let length = write_descriptors(&mut entry[ad_start..], long, file_descriptors);
@@ -859,5 +917,119 @@ mod tests {
         write_image(&iso, false, (2 * BLOCK_SIZE) as u64, &first, &[&[data, first[0]]]);
         assert!(extract(&iso, &output).unwrap_err().contains("allocation extent loop"));
         assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+    }
+
+    fn iso_record(name: &[u8], lba: u32, size: u32, flags: u8) -> Vec<u8> {
+        let mut record = vec![0; (33 + name.len()).next_multiple_of(2)];
+        record[0] = record.len() as u8;
+        record[2..6].copy_from_slice(&lba.to_le_bytes());
+        record[6..10].copy_from_slice(&lba.to_be_bytes());
+        record[10..14].copy_from_slice(&size.to_le_bytes());
+        record[14..18].copy_from_slice(&size.to_be_bytes());
+        record[18..25].copy_from_slice(&[104, 2, 13, 0, 0, 0, 0]);
+        record[25] = flags;
+        record[28] = 1;
+        record[31] = 1;
+        record[32] = name.len() as u8;
+        record[33..33 + name.len()].copy_from_slice(name);
+        record
+    }
+
+    #[test]
+    fn oversized_udf_bridge_extent_requires_matching_contiguous_iso_record() {
+        const FILE_SIZE: u32 = (1 << 30) + 13;
+        const ROOT_LBA: u32 = 24;
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let image = temp.0.join("bridge.iso");
+        let output = temp.0.join("output.bin");
+        let lba = PARTITION_START as u32 + FIRST_DATA;
+        let offset = u64::from(lba) * SECTOR_LOGICAL;
+        write_image(&image, false, u64::from(FILE_SIZE), &[descriptor(1, 13, FIRST_DATA)], &[]);
+        let mut file = OpenOptions::new().write(true).open(&image).unwrap();
+        let size_blocks = u64::from(FILE_SIZE).div_ceil(SECTOR_LOGICAL);
+        file.set_len(offset + size_blocks * SECTOR_LOGICAL).unwrap();
+        file.seek(SeekFrom::Start(257 * SECTOR_LOGICAL + 192)).unwrap();
+        let partition_blocks = FIRST_DATA + size_blocks as u32;
+        file.write_all(&partition_blocks.to_le_bytes()).unwrap();
+
+        let fixture = include_bytes!("../crates/iso9660/test.iso");
+        let mut descriptors = fixture[16 * BLOCK_SIZE..18 * BLOCK_SIZE].to_vec();
+        let volume_blocks = lba + size_blocks as u32;
+        descriptors[80..84].copy_from_slice(&volume_blocks.to_le_bytes());
+        descriptors[84..88].copy_from_slice(&volume_blocks.to_be_bytes());
+        let root = iso_record(&[0], ROOT_LBA, BLOCK_SIZE as u32, 2);
+        descriptors[156..156 + root.len()].copy_from_slice(&root);
+        file.seek(SeekFrom::Start(16 * SECTOR_LOGICAL)).unwrap();
+        file.write_all(&descriptors).unwrap();
+
+        let mut records = root;
+        records.extend(iso_record(&[1], ROOT_LBA, BLOCK_SIZE as u32, 2));
+        file.seek(SeekFrom::Start(u64::from(ROOT_LBA) * SECTOR_LOGICAL)).unwrap();
+        file.write_all(&records).unwrap();
+        let record_start = u64::from(ROOT_LBA) * SECTOR_LOGICAL + records.len() as u64;
+        std::fs::write(&output, b"existing output").unwrap();
+        for (iso_lba, size, flags) in [(lba + 1, FILE_SIZE, 0), (lba, FILE_SIZE - 1, 0), (lba, FILE_SIZE, 0x80)] {
+            file.seek(SeekFrom::Start(record_start)).unwrap();
+            file.write_all(&iso_record(b"BIG.BIN;1", iso_lba, size, flags)).unwrap();
+            assert!(extract(&image, &output).unwrap_err().contains("cover 13 of"));
+            assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+        }
+        file.seek(SeekFrom::Start(record_start)).unwrap();
+        file.write_all(&iso_record(b"BIG.BIN;1", lba, FILE_SIZE, 0)).unwrap();
+
+        // Inspect the normal streaming entry point without copying a GiB of
+        // sparse fixture data in CI.
+        struct CheckPrefix;
+        impl Write for CheckPrefix {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                assert_eq!(data[..32], [0xa5; 32]);
+                Err(io::Error::other("verified file data"))
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let err = crate::dispatch_single_file(
+            image.to_string_lossy().into_owned(), "/big.bin".into(), Some("UDF".into()),
+            &mut crate::entry_tools::Output::Stream(&mut CheckPrefix),
+        ).unwrap_err();
+        assert!(err.contains("verified file data"), "{err}");
+
+        file.set_len(offset + u64::from(FILE_SIZE) - 1).unwrap();
+        assert!(extract(&image, &output).unwrap_err().contains("cover 13 of"));
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+    }
+
+    #[test]
+    #[ignore = "requires the Rainbow Six 3 (Europe) ISO via DX_IMG and scratch directory via DX_SCRATCH"]
+    fn udf_bridge_real_disc() {
+        use sha2::{Digest, Sha256};
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        // Reference lengths and SHA-256 from 7-Zip's independent ISO 9660 view.
+        let files = [
+            ("vokes0_p.img", 1_383_759_888, "68cbc8e2d1ca7e2b17940b1f3a08f83342e1170566e019b17a1e86f648afba78"),
+            ("vokes1_p.img", 1_175_478_416, "e3ba6bb01100775a77d02866d99fc19e191aa665d6249ae7e63ca61b70443962"),
+            ("vokes2_p.img", 1_446_644_096, "9ab31a6db18326d296a9bac88dd370c043fd5e51735960438d71e423a8838cad"),
+        ];
+        let image = std::env::var("DX_IMG").unwrap();
+        let scratch = std::env::var_os("DX_SCRATCH").unwrap();
+        let output = TempDir::create(Path::new(&scratch)).unwrap();
+        let verify = |path: &Path, size, sha256| {
+            let mut digest = Sha256::new();
+            assert_eq!(io::copy(&mut File::open(path).unwrap(), &mut digest).unwrap(), size);
+            assert_eq!(format!("{:x}", digest.finalize()), sha256);
+            println!("{}: {size} bytes, SHA-256 {sha256}", path.file_name().unwrap().to_string_lossy());
+        };
+
+        let (name, size, sha256) = files[0];
+        let single = output.0.join("single.img");
+        crate::extract_single_file(image.clone(), format!("/{name}"), single.to_string_lossy().into_owned(), Some("UDF 1.02".into())).unwrap();
+        verify(&single, size, sha256);
+
+        let fs = UdfFs::new(File::open(image).unwrap(), 0, 0).unwrap();
+        let tree = output.0.join("tree");
+        crate::extract_dir_tree(fs, &Arc::new(AtomicBool::new(false)), "/", &tree.to_string_lossy()).unwrap();
+        for (name, size, sha256) in files {
+            verify(&tree.join(name), size, sha256);
+        }
     }
 }
