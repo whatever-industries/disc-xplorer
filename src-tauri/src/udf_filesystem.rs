@@ -63,6 +63,22 @@ fn tag_id(s: &[u8]) -> u16 {
     u16::from_le_bytes([s[0], s[1]])
 }
 
+// True when the block at `offset` starts with an allocation extent descriptor
+// tag whose checksum is valid. An unreadable block also counts, so a doubtful
+// case is left to the normal UDF reader.
+fn alloc_extent_tag_at(file: &File, offset: u64) -> bool {
+    let mut tag = [0u8; 16];
+    let read = file.try_clone().and_then(|mut f| {
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(&mut tag)
+    });
+    if read.is_err() { return true; }
+    let checksum = tag.iter().enumerate()
+        .filter(|&(i, _)| i != 4)
+        .fold(0u8, |sum, (_, &b)| sum.wrapping_add(b));
+    tag_id(&tag) == TAG_ALLOC_EXTENT && checksum == tag[4]
+}
+
 fn le16(b: &[u8], o: usize) -> u16 {
     if o + 2 > b.len() { return 0; }
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -725,7 +741,9 @@ impl UdfFs {
     }
 
     // Some DVD-ROM bridge discs store the full byte count in a single UDF
-    // short allocation descriptor, overwriting the extent-type bits. Only
+    // short allocation descriptor, overwriting the extent-type bits. A file of
+    // 1-2 GiB then reads as type 1, 2-3 GiB as type 2, and 3-4 GiB as type 3,
+    // a pointer to further allocation descriptors. Only
     // recover when the ISO 9660 entry independently describes the same file
     // at the same location and length. Ordinary sparse extents keep their
     // normal meaning, and either view can still expose files unique to it.
@@ -736,7 +754,7 @@ impl UdfFs {
             return None;
         }
         let (flags, size, ea_offset, ad_offset, base) = Self::fe_layout(fe);
-        if flags & 7 != 0 || le32(fe, ad_offset) != 8 || !(0x4000_0000..0x8000_0000).contains(&size) {
+        if flags & 7 != 0 || le32(fe, ad_offset) != 8 || !(0x4000_0000..=0xFFFF_FFFF).contains(&size) {
             return None;
         }
         let start = base.checked_add(le32(fe, ea_offset) as usize)?;
@@ -751,6 +769,11 @@ impl UdfFs {
         let lba = self.partition_start + lbn;
         let offset = lba * SECTOR_LOGICAL;
         if offset + size > self.file.metadata().ok()?.len() {
+            return None;
+        }
+        // Type 3 is also how a correctly mastered file points to more
+        // allocation descriptors. If one is really there, it is not an overflow.
+        if le32(descriptor, 0) >> 30 == 3 && alloc_extent_tag_at(&self.file, offset) {
             return None;
         }
 
@@ -937,16 +960,25 @@ mod tests {
 
     #[test]
     fn oversized_udf_bridge_extent_requires_matching_contiguous_iso_record() {
-        const FILE_SIZE: u32 = (1 << 30) + 13;
+        // The overflowed length can land in any extent type: 1 and 2 read as
+        // unrecorded extents, 3 as a pointer to more allocation descriptors.
+        for kind in 1..=3 {
+            oversized_bridge_extent_case(kind);
+        }
+    }
+
+    fn oversized_bridge_extent_case(kind: u32) {
+        let file_size: u32 = (kind << 30) + 13;
+        let rejected = if kind == 3 { "invalid allocation extent length 13" } else { "cover 13 of" };
         const ROOT_LBA: u32 = 24;
         let temp = TempDir::create(&std::env::temp_dir()).unwrap();
         let image = temp.0.join("bridge.iso");
         let output = temp.0.join("output.bin");
         let lba = PARTITION_START as u32 + FIRST_DATA;
         let offset = u64::from(lba) * SECTOR_LOGICAL;
-        write_image(&image, false, u64::from(FILE_SIZE), &[descriptor(1, 13, FIRST_DATA)], &[]);
+        write_image(&image, false, u64::from(file_size), &[descriptor(kind, 13, FIRST_DATA)], &[]);
         let mut file = OpenOptions::new().write(true).open(&image).unwrap();
-        let size_blocks = u64::from(FILE_SIZE).div_ceil(SECTOR_LOGICAL);
+        let size_blocks = u64::from(file_size).div_ceil(SECTOR_LOGICAL);
         file.set_len(offset + size_blocks * SECTOR_LOGICAL).unwrap();
         file.seek(SeekFrom::Start(257 * SECTOR_LOGICAL + 192)).unwrap();
         let partition_blocks = FIRST_DATA + size_blocks as u32;
@@ -968,14 +1000,30 @@ mod tests {
         file.write_all(&records).unwrap();
         let record_start = u64::from(ROOT_LBA) * SECTOR_LOGICAL + records.len() as u64;
         std::fs::write(&output, b"existing output").unwrap();
-        for (iso_lba, size, flags) in [(lba + 1, FILE_SIZE, 0), (lba, FILE_SIZE - 1, 0), (lba, FILE_SIZE, 0x80)] {
+        for (iso_lba, size, flags) in [(lba + 1, file_size, 0), (lba, file_size - 1, 0), (lba, file_size, 0x80)] {
             file.seek(SeekFrom::Start(record_start)).unwrap();
             file.write_all(&iso_record(b"BIG.BIN;1", iso_lba, size, flags)).unwrap();
-            assert!(extract(&image, &output).unwrap_err().contains("cover 13 of"));
+            assert!(extract(&image, &output).unwrap_err().contains(rejected));
             assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
         }
         file.seek(SeekFrom::Start(record_start)).unwrap();
-        file.write_all(&iso_record(b"BIG.BIN;1", lba, FILE_SIZE, 0)).unwrap();
+        file.write_all(&iso_record(b"BIG.BIN;1", lba, file_size, 0)).unwrap();
+
+        if kind == 3 {
+            // A real allocation extent descriptor at the target makes the
+            // type-3 extent a genuine pointer, even with a matching ISO record.
+            let mut tag = [0u8; 16];
+            tag[..2].copy_from_slice(&TAG_ALLOC_EXTENT.to_le_bytes());
+            tag[2] = 2;
+            tag[12..16].copy_from_slice(&FIRST_DATA.to_le_bytes());
+            tag[4] = tag.iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&tag).unwrap();
+            assert!(extract(&image, &output).unwrap_err().contains(rejected));
+            assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&[0xa5; 16]).unwrap();
+        }
 
         // Inspect the normal streaming entry point without copying a GiB of
         // sparse fixture data in CI.
@@ -993,8 +1041,8 @@ mod tests {
         ).unwrap_err();
         assert!(err.contains("verified file data"), "{err}");
 
-        file.set_len(offset + u64::from(FILE_SIZE) - 1).unwrap();
-        assert!(extract(&image, &output).unwrap_err().contains("cover 13 of"));
+        file.set_len(offset + u64::from(file_size) - 1).unwrap();
+        assert!(extract(&image, &output).unwrap_err().contains(rejected));
         assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
     }
 
@@ -1031,5 +1079,37 @@ mod tests {
         for (name, size, sha256) in files {
             verify(&tree.join(name), size, sha256);
         }
+    }
+
+    #[test]
+    #[ignore = "requires The Operative: No One Lives Forever (Europe) PS2 ISO via DX_IMG and scratch directory via DX_SCRATCH"]
+    fn udf_bridge_real_disc_type3_overflow() {
+        use sha2::{Digest, Sha256};
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        // 3.66 GiB, so the overflowed length reads as a type-3 extent. Reference
+        // SHA-256 from 7-Zip's ISO 9660 view and from a direct read of the extent.
+        const NAME: &str = "LITH_PS2.REZ";
+        const SIZE: u64 = 3_930_056_704;
+        const SHA256: &str = "1e6c026f2059c61042e91918127c10d30b513a79b9ccfa31e7dbda662c1d9661";
+        let image = std::env::var("DX_IMG").unwrap();
+        let scratch = std::env::var_os("DX_SCRATCH").unwrap();
+        let output = TempDir::create(Path::new(&scratch)).unwrap();
+        let verify = |path: &Path| {
+            let mut digest = Sha256::new();
+            assert_eq!(io::copy(&mut File::open(path).unwrap(), &mut digest).unwrap(), SIZE);
+            assert_eq!(format!("{:x}", digest.finalize()), SHA256);
+            println!("{}: {SIZE} bytes, SHA-256 {SHA256}", path.display());
+        };
+
+        let single = output.0.join("single.rez");
+        crate::extract_single_file(image.clone(), format!("/{NAME}"), single.to_string_lossy().into_owned(), Some("UDF 1.02".into())).unwrap();
+        verify(&single);
+        std::fs::remove_file(&single).unwrap();
+
+        let fs = UdfFs::new(File::open(image).unwrap(), 0, 0).unwrap();
+        let tree = output.0.join("tree");
+        crate::extract_dir_tree(fs, &Arc::new(AtomicBool::new(false)), "/", &tree.to_string_lossy()).unwrap();
+        verify(&tree.join(NAME));
     }
 }
