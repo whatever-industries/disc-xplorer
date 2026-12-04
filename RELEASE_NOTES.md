@@ -1,4 +1,4 @@
-We extended last release's fix for malformed UDF records to files up to 4 GiB, so large files on some DVDs that contain both UDF and ISO 9660 now extract in full. This includes the European PlayStation 2 release of The Operative: No One Lives Forever.
+Large files on some DVDs that contain both UDF and ISO 9660 now extract in full up to 4 GiB. The malformed-UDF fix in 2.1.15 covered files up to 2 GiB. This includes the European PlayStation 2 release of The Operative: No One Lives Forever.
 
 ---
 
