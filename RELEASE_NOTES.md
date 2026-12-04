@@ -1,4 +1,4 @@
-Updated the bundled redumper to [b778](https://github.com/superg/redumper/releases/tag/b778).
+We fixed a UDF extraction bug that could leave large files empty or incomplete. Files whose allocation information spans multiple blocks now extract in full. Disc Xplorer reports an error if that information is incomplete.
 
 ---
 
@@ -6,9 +6,9 @@ Updated the bundled redumper to [b778](https://github.com/superg/redumper/releas
 
 | Platform |
 |----------|
-| [**Windows (x64)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.12/Disc.Xplorer_Windows_x64_v2.1.12.exe) |
-| [**Windows (ARM)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.12/Disc.Xplorer_Windows_ARM_v2.1.12.exe) |
-| [**macOS (Apple Silicon)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.12/Disc.Xplorer_macOS_ARM_v2.1.12.zip) |
-| [**macOS (Intel)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.12/Disc.Xplorer_macOS_x64_v2.1.12.zip) |
-| [**Linux (x64)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.12/Disc.Xplorer_Linux_x64_v2.1.12.AppImage) |
-| [**Linux (ARM)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.12/Disc.Xplorer_Linux_ARM_v2.1.12.AppImage) |
+| [**Windows (x64)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.13/Disc.Xplorer_Windows_x64_v2.1.13.exe) |
+| [**Windows (ARM)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.13/Disc.Xplorer_Windows_ARM_v2.1.13.exe) |
+| [**macOS (Apple Silicon)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.13/Disc.Xplorer_macOS_ARM_v2.1.13.zip) |
+| [**macOS (Intel)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.13/Disc.Xplorer_macOS_x64_v2.1.13.zip) |
+| [**Linux (x64)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.13/Disc.Xplorer_Linux_x64_v2.1.13.AppImage) |
+| [**Linux (ARM)**](https://github.com/whatever-industries/disc-xplorer/releases/download/v2.1.13/Disc.Xplorer_Linux_ARM_v2.1.13.AppImage) |

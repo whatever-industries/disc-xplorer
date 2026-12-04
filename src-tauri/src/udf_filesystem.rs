@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -13,8 +14,10 @@ const TAG_TERM: u16 = 8;
 const TAG_LVID: u16 = 9;
 const TAG_FSD: u16 = 256;
 const TAG_FID: u16 = 257;
+const TAG_ALLOC_EXTENT: u16 = 258;
 const TAG_FILE_ENTRY: u16 = 261;
 const TAG_EXT_FILE_ENTRY: u16 = 266;
+const ALLOC_EXTENT_HEADER: usize = 24;
 
 const FILE_TYPE_VAT: u8 = 248;
 
@@ -298,39 +301,76 @@ impl UdfFs {
         let alloc_type = icb_flags & 0x0007;
         let l_ea = le32(fe, l_ea_off) as usize;
         let l_ad = le32(fe, l_ad_off) as usize;
-        let ad_start = alloc_base + l_ea;
+        let ad_start = alloc_base.checked_add(l_ea).ok_or("UDF: invalid file entry allocation length")?;
+        let ad_end = ad_start.checked_add(l_ad).ok_or("UDF: invalid file entry allocation length")?;
+        let mut descriptors = fe.get(ad_start..ad_end).ok_or("UDF: allocation data extends past the file entry")?;
 
         if alloc_type == 3 {
-            let end = (ad_start + l_ad).min(2048);
-            dest.write_all(&fe[ad_start..end]).map_err(|e| format!("Write: {e}"))?;
-            return Ok(());
+            if info_len > descriptors.len() as u64 {
+                return Err("UDF: embedded file data is shorter than the file size".into());
+            }
+            return dest.write_all(&descriptors[..info_len as usize]).map_err(|e| format!("Write: {e}"));
         }
 
-        let ad_size: usize = if alloc_type == 0 { 8 } else { 16 };
-        let mut off = ad_start;
-        let ad_end = (ad_start + l_ad).min(2048);
-        let mut written: u64 = 0;
+        let ad_size = match alloc_type {
+            0 => 8,
+            1 => 16,
+            _ => return Err(format!("UDF: unsupported allocation descriptor format {alloc_type}")),
+        };
+        let mut continuation;
+        let mut visited = HashSet::new();
+        let mut remaining = info_len;
+        let mut extents = Vec::new();
 
-        while off + ad_size <= ad_end && written < info_len {
-            let len_raw = le32(fe, off);
-            let ext_len = (len_raw & 0x3FFF_FFFF) as u64;
-            let ext_lbn = le32(fe, off + 4) as u64;
+        // Validate the allocation chain before opening the output. A file entry
+        // can point to a descriptor block before listing any of its file data.
+        while remaining > 0 {
+            let Some((descriptor, rest)) = descriptors.split_at_checked(ad_size) else {
+                return Err(format!("UDF: allocation descriptors cover {} of {info_len} file bytes", info_len - remaining));
+            };
+            descriptors = rest;
+            let len_raw = le32(descriptor, 0);
+            let ext_len = (len_raw & 0x3FFF_FFFF) as usize;
+            let lbn = le32(descriptor, 4) as u64;
             let ext_type = (len_raw >> 30) & 0x3;
-            if ext_type == 0 && ext_len > 0 {
-                let to_write = ext_len.min(info_len - written);
-                let part_ref = if alloc_type == 0 { fe_part_ref } else { le16(fe, off + 8) };
-                let mut rem = to_write;
-                let mut lbn = ext_lbn;
-                while rem > 0 {
-                    let sec = self.read_sector_for_part(lbn, part_ref)?;
-                    let n = rem.min(2048) as usize;
-                    dest.write_all(&sec[..n]).map_err(|e| format!("Write: {e}"))?;
-                    rem -= n as u64;
-                    lbn += 1;
+            let extent_part_ref = if alloc_type == 0 { fe_part_ref } else { le16(descriptor, 8) };
+            if ext_type == 3 {
+                if !(ALLOC_EXTENT_HEADER..=SECTOR_LOGICAL as usize).contains(&ext_len) {
+                    return Err(format!("UDF: invalid allocation extent length {ext_len} at LBN {lbn}"));
                 }
-                written += to_write;
+                if !visited.insert((extent_part_ref, lbn)) {
+                    return Err(format!("UDF: allocation extent loop at LBN {lbn}"));
+                }
+                continuation = self.read_sector_for_part(lbn, extent_part_ref)?;
+                if tag_id(&continuation) != TAG_ALLOC_EXTENT {
+                    return Err(format!("UDF: expected allocation extent descriptor at LBN {lbn}"));
+                }
+                let descriptor_bytes = le32(&continuation, 20) as usize;
+                if descriptor_bytes > ext_len - ALLOC_EXTENT_HEADER {
+                    return Err(format!("UDF: allocation descriptors extend past the extent at LBN {lbn}"));
+                }
+                descriptors = &continuation[ALLOC_EXTENT_HEADER..ALLOC_EXTENT_HEADER + descriptor_bytes];
+            } else if ext_len > 0 {
+                let length = (ext_len as u64).min(remaining);
+                let location = (ext_type == 0).then_some((lbn, extent_part_ref));
+                extents.push((location, length));
+                remaining -= length;
             }
-            off += ad_size;
+        }
+
+        // Both unrecorded extent types represent zero-filled file data.
+        for (location, mut remaining) in extents {
+            let mut block = 0;
+            while remaining > 0 {
+                let sector = match location {
+                    Some((lbn, part_ref)) => self.read_sector_for_part(lbn + block, part_ref)?,
+                    None => [0; SECTOR_LOGICAL as usize],
+                };
+                let count = remaining.min(SECTOR_LOGICAL) as usize;
+                dest.write_all(&sector[..count]).map_err(|e| format!("Write: {e}"))?;
+                remaining -= count as u64;
+                block += 1;
+            }
         }
         Ok(())
     }
@@ -691,4 +731,133 @@ impl UdfFs {
         self.copy_alloc_to_file(&fe, part_ref, dest)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio_export::TempDir;
+
+    const BLOCK_SIZE: usize = SECTOR_LOGICAL as usize;
+    const PARTITION_START: usize = 270;
+    const FIRST_CONTINUATION: u32 = 3;
+    const SECOND_CONTINUATION: u32 = 4;
+    const FIRST_DATA: u32 = 5;
+    const SECOND_DATA: u32 = 6;
+
+    fn descriptor(kind: u32, length: u32, lbn: u32) -> [u8; 16] {
+        let mut descriptor = [0; 16];
+        descriptor[..4].copy_from_slice(&((kind << 30) | length).to_le_bytes());
+        descriptor[4..8].copy_from_slice(&lbn.to_le_bytes());
+        descriptor
+    }
+
+    fn write_descriptors(block: &mut [u8], long: bool, descriptors: &[[u8; 16]]) -> u32 {
+        let size = if long { 16 } else { 8 };
+        for (slot, descriptor) in block.chunks_exact_mut(size).zip(descriptors) {
+            slot.copy_from_slice(&descriptor[..size]);
+        }
+        (size * descriptors.len()) as u32
+    }
+
+    fn write_image(
+        path: &Path,
+        long: bool,
+        file_size: u64,
+        file_descriptors: &[[u8; 16]],
+        continuation_descriptors: &[&[[u8; 16]]],
+    ) {
+        let mut image = vec![0; (PARTITION_START + 7) * BLOCK_SIZE];
+        let mut blocks: Vec<_> = image.chunks_exact_mut(BLOCK_SIZE).collect();
+        blocks[256][0..2].copy_from_slice(&TAG_AVDP.to_le_bytes());
+        blocks[256][4] = TAG_AVDP as u8;
+        blocks[256][16..20].copy_from_slice(&(3 * BLOCK_SIZE as u32).to_le_bytes());
+        blocks[256][20..24].copy_from_slice(&257u32.to_le_bytes());
+        blocks[257][0..2].copy_from_slice(&TAG_PD.to_le_bytes());
+        blocks[257][188..192].copy_from_slice(&(PARTITION_START as u32).to_le_bytes());
+        blocks[258][0..2].copy_from_slice(&TAG_LVD.to_le_bytes());
+        blocks[259][0..2].copy_from_slice(&TAG_TERM.to_le_bytes());
+        blocks[PARTITION_START][0..2].copy_from_slice(&TAG_FSD.to_le_bytes());
+        blocks[PARTITION_START][404..408].copy_from_slice(&1u32.to_le_bytes());
+
+        // Embed the root directory's single entry in its file entry.
+        let root = &mut blocks[PARTITION_START + 1];
+        root[0..2].copy_from_slice(&TAG_FILE_ENTRY.to_le_bytes());
+        root[34] = 3;
+        root[56..64].copy_from_slice(&48u64.to_le_bytes());
+        root[172..176].copy_from_slice(&48u32.to_le_bytes());
+        let fid = &mut root[176..224];
+        fid[0..2].copy_from_slice(&TAG_FID.to_le_bytes());
+        fid[19] = 8;
+        fid[24..28].copy_from_slice(&2u32.to_le_bytes());
+        fid[38..46].copy_from_slice(b"\x08BIG.BIN");
+
+        let entry = &mut blocks[PARTITION_START + 2];
+        let (tag, ad_start) = if long { (TAG_EXT_FILE_ENTRY, 216) } else { (TAG_FILE_ENTRY, 176) };
+        entry[0..2].copy_from_slice(&tag.to_le_bytes());
+        entry[34] = u8::from(long);
+        entry[56..64].copy_from_slice(&file_size.to_le_bytes());
+        let length = write_descriptors(&mut entry[ad_start..], long, file_descriptors);
+        entry[ad_start - 4..ad_start].copy_from_slice(&length.to_le_bytes());
+
+        for (offset, descriptors) in continuation_descriptors.iter().enumerate() {
+            let block = &mut blocks[PARTITION_START + FIRST_CONTINUATION as usize + offset];
+            block[0..2].copy_from_slice(&TAG_ALLOC_EXTENT.to_le_bytes());
+            let length = write_descriptors(&mut block[ALLOC_EXTENT_HEADER..], long, descriptors);
+            block[20..24].copy_from_slice(&length.to_le_bytes());
+        }
+        blocks[PARTITION_START + FIRST_DATA as usize].fill(0xa5);
+        blocks[PARTITION_START + SECOND_DATA as usize].fill(0x5a);
+        std::fs::write(path, image).unwrap();
+    }
+
+    fn extract(image: &Path, output: &Path) -> Result<(), String> {
+        crate::extract_single_file(
+            image.to_string_lossy().into_owned(),
+            "/BIG.BIN".into(),
+            output.to_string_lossy().into_owned(),
+            Some("UDF".into()),
+        )
+    }
+
+    #[test]
+    fn extracts_udf_file_from_chained_descriptors() {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let iso = temp.0.join("chained.iso");
+        let output = temp.0.join("output.bin");
+        let first = [descriptor(3, BLOCK_SIZE as u32, FIRST_CONTINUATION)];
+        let continuation = [
+            descriptor(0, BLOCK_SIZE as u32, FIRST_DATA),
+            descriptor(1, BLOCK_SIZE as u32, FIRST_DATA),
+            descriptor(3, BLOCK_SIZE as u32, SECOND_CONTINUATION),
+        ];
+        let tail = [descriptor(2, BLOCK_SIZE as u32, 0), descriptor(0, BLOCK_SIZE as u32, SECOND_DATA)];
+        let mut expected = vec![0xa5; BLOCK_SIZE];
+        expected.resize(3 * BLOCK_SIZE, 0);
+        expected.extend_from_slice(&[0x5a; 13]);
+
+        for long in [false, true] {
+            write_image(&iso, long, expected.len() as u64, &first, &[&continuation, &tail]);
+            extract(&iso, &output).unwrap();
+            assert_eq!(std::fs::read(&output).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn incomplete_or_cyclic_udf_chain_does_not_replace_output() {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let iso = temp.0.join("incomplete.iso");
+        let output = temp.0.join("output.bin");
+        let first = [descriptor(3, BLOCK_SIZE as u32, FIRST_CONTINUATION)];
+        let data = descriptor(0, BLOCK_SIZE as u32, FIRST_DATA);
+        std::fs::write(&output, b"existing output").unwrap();
+
+        write_image(&iso, false, (2 * BLOCK_SIZE) as u64, &first, &[&[data]]);
+        assert!(extract(&iso, &output).unwrap_err().contains("cover 2048 of 4096 file bytes"));
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+
+        write_image(&iso, false, (2 * BLOCK_SIZE) as u64, &first, &[&[data, first[0]]]);
+        assert!(extract(&iso, &output).unwrap_err().contains("allocation extent loop"));
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+    }
 }
