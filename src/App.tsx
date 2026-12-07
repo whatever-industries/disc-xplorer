@@ -567,18 +567,22 @@ function isNestedImage(name: string): boolean {
   return dot >= 0 && NESTED_IMAGE_EXTS.includes(name.slice(dot + 1).toLowerCase());
 }
 
-function isMountable(path: string, platform: string): boolean {
+function mountLabelForImage(path: string, platform: string, filesystems: readonly string[]): string | null {
   const lower = path.toLowerCase();
-  if (lower.endsWith(".iso") || lower.endsWith(".img")) return true;
-  if (platform === "macos" && (lower.endsWith(".dmg") || lower.endsWith(".cdr"))) return true;
-  if (platform === "linux" && (
-    lower.endsWith(".cue") || lower.endsWith(".mds") || lower.endsWith(".mdx") ||
-    lower.endsWith(".nrg") || lower.endsWith(".ccd") ||
-    lower.endsWith(".toc") || lower.endsWith(".b5t") || lower.endsWith(".b6t") || lower.endsWith(".bwt") ||
-    lower.endsWith(".c2d") || lower.endsWith(".pdi") || lower.endsWith(".gi") ||
-    lower.endsWith(".daa")
-  )) return true;
-  return false;
+  const nativeImage = /\.(iso|img)$/.test(lower)
+    || (platform === "macos" && /\.(dmg|cdr)$/.test(lower))
+    || (platform === "linux" && /\.(cue|mds|mdx|nrg|ccd|toc|b5t|b6t|bwt|c2d|pdi|gi|daa)$/.test(lower));
+  if (!nativeImage) return null;
+
+  if (filesystems.includes("XDVDFS")) {
+    // An Xbox Redump can expose a standard video partition alongside XDVDFS.
+    return filesystems.some(fs => fs === "ISO 9660" || /^UDF(?: |$)/.test(fs))
+      ? "Mount Video Partition" : null;
+  }
+
+  const browseOnly = ["FATX", "XTAF", "GameCube GCM", "Wii GCM", "3DO OperaFS"];
+  if (filesystems.length && filesystems.every(fs => browseOnly.includes(fs))) return null;
+  return "Mount Disc Image";
 }
 
 // Ask each newly revealed folder whether it has subfolders of its own, so its
@@ -731,7 +735,8 @@ function App() {
   // Every filesystem on the disc, not just the one being browsed. A cue disc
   // with audio opens in audio view with no filesystem selected, so "does this
   // disc have files as well as tracks" cannot be answered from activeFilesystem.
-  const [discFilesystems, setDiscFilesystems] = useState<string[]>([]);
+  const [discDetection, setDiscDetection] = useState<{ imagePath: string; filesystems: string[] } | null>(null);
+  const discFilesystems = discDetection?.filesystems ?? [];
   // CD-TEXT, when the disc carries it. Most do not, so this is usually empty.
   const [cdText, setCdText] = useState<CdText | null>(null);
   const [sidebarPath, setSidebarPath] = useState<string>("");
@@ -772,6 +777,7 @@ function App() {
   // released version. Shown in the status bar and the window title.
   const [appVersion, setAppVersion] = useState("");
   const [mountedDevice, setMountedDevice] = useState<string | null>(null);
+  const [mounting, setMounting] = useState(false);
   const [physicalDiscActive, setPhysicalDiscActive] = useState(false);
   const physicalDriveSelection = useRef(0);
   // Starting guesses only — measureColumns below replaces them with the real
@@ -950,6 +956,8 @@ function App() {
     () => (localStorage.getItem("forkMode") as ForkMode) || "hide"
   );
   const [platform, setPlatform] = useState<string>("");
+  const mountLabel = sourceImagePath && discDetection?.imagePath === sourceImagePath
+    ? mountLabelForImage(sourceImagePath, platform, discFilesystems) : null;
   const [showCdemuPrompt, setShowCdemuPrompt] = useState(false);
   const [cdemuInstalling, setCdemuInstalling] = useState(false);
   const [cdemuInstallMsg, setCdemuInstallMsg] = useState<string | null>(null);
@@ -2392,7 +2400,7 @@ function App() {
   }
 
   async function openImageAtPath(path: string) {
-    physicalDriveSelection.current++;
+    const selection = ++physicalDriveSelection.current;
     setShowSettings(false);
     setWorkspaceMode("browse");
     // A track .bin that belongs to a cue sheet: open the cue instead, so the
@@ -2401,10 +2409,12 @@ function App() {
       const cue = await invoke<string | null>("find_cue_for_bin", { binPath: path }).catch(() => null);
       if (cue) path = cue;
     }
+    if (physicalDriveSelection.current !== selection) return;
     const name = path.split(/[/\\]/).pop() ?? path;
     setActiveFilesystem("");
     setImagePath(path);
     setSourceImagePath(path);
+    setDiscDetection(null);
     setImageName(name);
     setError(null);
     const lowerName = name.toLowerCase();
@@ -2449,8 +2459,9 @@ function App() {
               : invoke<TrackInfo[]>("get_cue_tracks", { cuePath: path }),
         invoke<string[]>("get_disc_filesystems", { imagePath: path }).catch(() => ["ISO 9660"]),
       ]);
+      if (physicalDriveSelection.current !== selection) return;
       setCueTracks(tracks);
-      setDiscFilesystems(filesystems);
+      setDiscDetection({ imagePath: path, filesystems });
       setSidebarPath("__root");
 
       const sessions = [...new Set(tracks.map((t) => t.session))].sort((a, b) => a - b);
@@ -2530,7 +2541,8 @@ function App() {
       setSidebarPath("/");
 
       const filesystems = await invoke<string[]>("get_disc_filesystems", { imagePath: path }).catch(() => ["ISO 9660"]);
-      setDiscFilesystems(filesystems);
+      if (physicalDriveSelection.current !== selection) return;
+      setDiscDetection({ imagePath: path, filesystems });
       const makeFsNode = (fs: string): TreeNode => ({
         name: fs,
         path: `__fs_${fs.toLowerCase().replace(/ /g, "_")}`,
@@ -2690,40 +2702,38 @@ function App() {
   }, []);
 
   async function mountImage() {
-    if (!sourceImagePath) return;
+    if (!sourceImagePath || !mountLabel || mounting) return;
+    const selection = physicalDriveSelection.current;
+    setMounting(true);
     try {
       const result = await invoke<MountResult>("mount_disc_image", { imagePath: sourceImagePath });
+      if (physicalDriveSelection.current !== selection) {
+        await invoke("unmount_disc_image", { device: result.device });
+        return;
+      }
       setMountedDevice(result.device);
       setError(null);
-      // Keep browsing via the source image using our own readers — macOS may not
-      // be able to read the mounted filesystem (e.g. UDF 2.50 is unsupported).
-      // The mount makes the device visible in Finder/Disk Utility.
-      const name = imageName; // already set from the source image
-      const rootNode: TreeNode = { name, path: "/", nodeType: "root", children: null, expanded: false };
-      setTree([rootNode]);
-      await loadDirectory(sourceImagePath, "/");
-      const entries2 = await invoke<DiscEntry[]>("list_disc_contents", { imagePath: sourceImagePath, dirPath: "/", showResourceForks: forkModeRef.current === "list" });
-      const subDirs = entries2.filter(e => e.is_dir).map(e => ({
-        name: e.name, path: `/${e.name}`, nodeType: "dir" as NodeType, children: null, expanded: false,
-      }));
-      setTree([{ ...rootNode, expanded: true, children: subDirs }]);
     } catch (e) {
-      setError(String(e));
+      if (physicalDriveSelection.current === selection) setError(String(e));
+    } finally {
+      setMounting(false);
     }
   }
 
   async function unmountImage() {
     if (!mountedDevice) return;
+    const selection = physicalDriveSelection.current;
     try {
       await invoke("unmount_disc_image", { device: mountedDevice });
+      setMountedDevice(current => current === mountedDevice ? null : current);
+      if (physicalDriveSelection.current === selection) setError(null);
     } catch (e) {
-      setError(String(e));
+      if (physicalDriveSelection.current === selection) setError(String(e));
     }
-    setMountedDevice(null);
-    // Keep the disc image open in the app after unmounting.
   }
 
   function ejectImage() {
+    physicalDriveSelection.current++;
     setSourceImagePath(null);
     setImagePath(null);
     setImageName("");
@@ -2731,7 +2741,7 @@ function App() {
     setAudioEntries([]);
     setTree([]);
     setCueTracks([]);
-    setDiscFilesystems([]);
+    setDiscDetection(null);
     setCdText(null);
     setActiveFilesystem("");
     setSidebarPath("");
@@ -2785,7 +2795,7 @@ function App() {
     setAudioEntries([]);
     setTree([]);
     setCueTracks([]);
-    setDiscFilesystems([]);
+    setDiscDetection(null);
     setCdText(null);
     setActiveFilesystem("");
     setSidebarPath("");
@@ -2831,7 +2841,7 @@ function App() {
     setError(null);
     setWarn(null);
     setCueTracks([]);
-    setDiscFilesystems([]);
+    setDiscDetection(null);
     setActiveFilesystem("");
     setEntries([]);
     setAudioEntries([]);
@@ -3584,8 +3594,8 @@ function App() {
           )}
           {mountedDevice
             ? <button className="btn-open btn-open-secondary btn-unmount" onClick={unmountImage}>{tr("Unmount Disc Image")}</button>
-            : sourceImagePath && isMountable(sourceImagePath, platform)
-              ? <button className="btn-open btn-open-secondary" onClick={mountImage}>{tr("Mount Disc Image")}</button>
+            : mountLabel
+              ? <button className="btn-open btn-open-secondary" onClick={mountImage} disabled={mounting}>{tr(mountLabel)}</button>
               : null
           }
           {platform === "linux" && sourceImagePath && isCdemuEmulatable(sourceImagePath) && (

@@ -2521,6 +2521,79 @@ pub struct MountResult {
 
 pub struct MountedImages(pub Mutex<Vec<String>>);
 
+#[cfg(any(target_os = "windows", test))]
+fn verify_windows_mount(
+    drive_letters: &str,
+    mut read_root: impl FnMut(&str) -> io::Result<()>,
+    detach: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    for line in drive_letters.lines() {
+        let [letter] = line.trim().as_bytes() else { continue };
+        if !letter.is_ascii_alphabetic() { continue }
+        let root = format!("{}:\\", letter.to_ascii_uppercase() as char);
+        if read_root(&root).is_ok() {
+            return Ok(root);
+        }
+    }
+
+    let message = "Windows could not read the mounted image. Browse the image directly in Disc Xplorer.";
+    match detach() {
+        Ok(()) => Err(message.into()),
+        Err(error) => Err(format!("{message} Windows could not detach the image: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod windows_mount_tests {
+    use super::*;
+
+    #[test]
+    fn chooses_only_a_readable_windows_drive() {
+        let mut checked = Vec::new();
+        let root = verify_windows_mount("\r\nE\r\nf\r\n", |root| {
+            checked.push(root.to_owned());
+            if root == "E:\\" { Err(io::Error::other("Unreadable")) } else { Ok(()) }
+        }, || panic!("a readable drive must stay attached")).unwrap();
+        assert_eq!(checked, ["E:\\", "F:\\"]);
+        assert_eq!(root, "F:\\");
+    }
+
+    #[test]
+    fn detaches_if_windows_assigned_no_readable_drive() {
+        for letters in ["", "E:\\", "E"] {
+            let mut detached = false;
+            let error = verify_windows_mount(letters, |_| Err(io::Error::other("Unreadable")), || {
+                detached = true;
+                Ok(())
+            }).unwrap_err();
+            assert!(detached);
+            assert!(error.contains("Browse the image directly"));
+        }
+        let error = verify_windows_mount("", |_| panic!("no drive to read"), || Err("Device busy".into())).unwrap_err();
+        assert!(error.contains("Windows could not detach the image: Device busy"));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_image_command(image_path: &str, script: &str) -> io::Result<std::process::Output> {
+    Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("DISC_XPLORER_MOUNT_IMAGE", image_path)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+}
+
+#[cfg(target_os = "windows")]
+fn dismount_windows_image(image_path: &str) -> Result<(), String> {
+    let out = windows_image_command(image_path, "Dismount-DiskImage -ImagePath $env:DISC_XPLORER_MOUNT_IMAGE -ErrorAction Stop")
+        .map_err(|e| format!("Dismount-DiskImage failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 #[tauri::command]
 fn mount_disc_image(
     image_path: String,
@@ -2552,25 +2625,41 @@ fn mount_disc_image(
 
     #[cfg(target_os = "windows")]
     {
-        let escaped = image_path.replace('\'', "''");
-        let script = format!(
-            "$d = Mount-DiskImage -ImagePath '{escaped}' -PassThru; ($d | Get-Volume).DriveLetter"
-        );
-        let out = Command::new("powershell")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-Command", &script])
-            .output()
+        // Once attached, return success from this command even if volume
+        // enumeration fails, so Rust can still detach the new image.
+        let out = windows_image_command(&image_path, r#"
+            $ErrorActionPreference = 'Stop'
+            $path = $env:DISC_XPLORER_MOUNT_IMAGE
+            if ((Get-DiskImage -ImagePath $path).Attached) {
+                throw 'This disc image is already mounted.'
+            }
+            $disk = Mount-DiskImage -ImagePath $path -PassThru
+            try { $disk | Get-Volume | ForEach-Object { $_.DriveLetter } }
+            catch { [Console]::Error.WriteLine($_.Exception.Message) }
+            exit 0
+        "#)
             .map_err(|e| format!("Mount-DiskImage failed: {e}"))?;
 
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
 
-        let letter = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if letter.is_empty() {
-            return Err("Could not determine drive letter".to_string());
-        }
-        let mount_point = format!("{letter}:\\");
+        let mount_point = verify_windows_mount(&String::from_utf8_lossy(&out.stdout), |root| {
+            // Windows can publish a drive letter slightly before its root is readable.
+            for _ in 0..2 {
+                if fs::read_dir(root).and_then(|mut dir| dir.next().transpose()).is_ok() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            fs::read_dir(root)?.next().transpose().map(|_| ())
+        }, || {
+            let detached = dismount_windows_image(&image_path);
+            if detached.is_err() {
+                state.0.lock().unwrap().push(image_path.clone());
+            }
+            detached
+        })?;
         state.0.lock().unwrap().push(image_path.clone());
         Ok(MountResult { mount_point, device: image_path })
     }
@@ -2733,19 +2822,7 @@ fn unmount_disc_image(
     }
 
     #[cfg(target_os = "windows")]
-    {
-        let escaped = device.replace('\'', "''");
-        let script = format!("Dismount-DiskImage -ImagePath '{escaped}'");
-        let out = Command::new("powershell")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-Command", &script])
-            .output()
-            .map_err(|e| format!("Dismount-DiskImage failed: {e}"))?;
-
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-    }
+    dismount_windows_image(&device)?;
 
     #[cfg(target_os = "linux")]
     {
@@ -2788,12 +2865,7 @@ fn detach_all(devices: &[String]) {
 
     #[cfg(target_os = "windows")]
     for device in devices {
-        let escaped = device.replace('\'', "''");
-        let script = format!("Dismount-DiskImage -ImagePath '{escaped}'");
-        let _ = Command::new("powershell")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-Command", &script])
-            .output();
+        let _ = dismount_windows_image(device);
     }
 
     #[cfg(target_os = "linux")]
