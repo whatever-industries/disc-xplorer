@@ -97,11 +97,11 @@ test('package inspection rejects wrong architectures, versions, permissions and 
   assert.throws(() => execFileSync('python3', [inspect, 'windows-x86_64', zip, '2.0.17'], { stdio: 'pipe' }));
 });
 
-test('all six signed packages pass before upload; uploaded digests must match that audit', async t => {
+test('all five signed packages pass before upload; uploaded digests must match that audit', async t => {
   const { auditUpdaterPackages } = await auditModule;
   const { validateUploadedAssets } = await import('../scripts/validate-updater-manifest.mjs');
   const directory = fixture(t), key = signer();
-  const suffixes = { 'darwin-aarch64': 'macOS_ARM.app.tar.gz', 'darwin-x86_64': 'macOS_x64.app.tar.gz',
+  const suffixes = { 'darwin-aarch64': 'macOS_ARM.app.tar.gz',
     'windows-x86_64': 'Windows_x64.exe', 'windows-aarch64': 'Windows_ARM.exe',
     'linux-x86_64': 'Linux_x64.AppImage.tar.gz', 'linux-aarch64': 'Linux_ARM.AppImage.tar.gz' };
   const manifest = { version: '2.0.17', pub_date: '2026-10-27T00:00:00Z', platforms: {} };
@@ -114,7 +114,7 @@ test('all six signed packages pass before upload; uploaded digests must match th
   }
   const config = { version: '2.0.17', plugins: { updater: { pubkey: key.encodedKey } } };
   const report = auditUpdaterPackages(manifest, config, directory);
-  assert.equal(report.assets.length, 6);
+  assert.equal(report.assets.length, 5);
   validateUploadedAssets(manifest, report.assets, report);
   const damaged = report.assets.map((asset, i) => i ? asset : { ...asset, digest: 'sha256:' + '0'.repeat(64) });
   assert.throws(() => validateUploadedAssets(manifest, damaged, report), /Uploaded bytes differ/);

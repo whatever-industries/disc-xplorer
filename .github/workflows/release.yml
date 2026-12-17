@@ -42,9 +42,6 @@ jobs:
           - platform: macos-15
             target: aarch64-apple-darwin
             artifact_suffix: macOS_ARM
-          - platform: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact_suffix: macOS_x64
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_suffix: Windows_x64
@@ -108,7 +105,6 @@ jobs:
           TAG=$(node -p "require('./.redumper/upstream.json').tag")
           echo "REDUMPER_VERSION=$TAG" >> "$GITHUB_ENV"
           case "${{ matrix.target }}" in
-            x86_64-apple-darwin)       ASSET="redumper-${TAG}-macos-x64.zip"     ;;
             aarch64-apple-darwin)      ASSET="redumper-${TAG}-macos-arm64.zip"   ;;
             x86_64-pc-windows-msvc)    ASSET="redumper-${TAG}-windows-x64.zip"   ;;
             aarch64-pc-windows-msvc)   ASSET="redumper-${TAG}-windows-arm64.zip" ;;
@@ -323,7 +319,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: disc-xplorer-${{ matrix.artifact_suffix }}
-          # These exist only to hand the binaries from the six build jobs to the
+          # These exist only to hand the binaries from the build jobs to the
           # release job minutes later; the release then holds the same files, so
           # after that they are dead weight. Public repos get Actions storage
           # free, so this costs nothing either way — it just stops hundreds of
@@ -362,11 +358,11 @@ jobs:
           TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
           VERSION=$(node -p "require('./package.json').version")
           test "$TAG" = "v$VERSION"
-          for name in "Disc Xplorer_macOS_ARM_v$VERSION.zip" "Disc Xplorer_macOS_x64_v$VERSION.zip" "Disc Xplorer_Windows_x64_v$VERSION.exe" "Disc Xplorer_Windows_ARM_v$VERSION.exe" "Disc Xplorer_Linux_x64_v$VERSION.AppImage" "Disc Xplorer_Linux_ARM_v$VERSION.AppImage"; do
+          for name in "Disc Xplorer_macOS_ARM_v$VERSION.zip" "Disc Xplorer_Windows_x64_v$VERSION.exe" "Disc Xplorer_Windows_ARM_v$VERSION.exe" "Disc Xplorer_Linux_x64_v$VERSION.AppImage" "Disc Xplorer_Linux_ARM_v$VERSION.AppImage"; do
             test -s "$name"
           done
           for name in \
-            "Disc Xplorer_macOS_ARM_v$VERSION.app.tar.gz" "Disc Xplorer_macOS_x64_v$VERSION.app.tar.gz" \
+            "Disc Xplorer_macOS_ARM_v$VERSION.app.tar.gz" \
             "Disc Xplorer_Windows_x64_v$VERSION.exe" "Disc Xplorer_Windows_ARM_v$VERSION.exe" \
             "Disc Xplorer_Linux_x64_v$VERSION.AppImage.tar.gz" "Disc Xplorer_Linux_ARM_v$VERSION.AppImage.tar.gz"; do
             test -s "$name" && test -s "$name.sig"
@@ -387,7 +383,6 @@ jobs:
             "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
             "platforms": {
               "darwin-aarch64": { "url": "$base/Disc.Xplorer_macOS_ARM_v$VERSION.app.tar.gz", "signature": "$(sig "Disc Xplorer_macOS_ARM_v$VERSION.app.tar.gz")" },
-              "darwin-x86_64": { "url": "$base/Disc.Xplorer_macOS_x64_v$VERSION.app.tar.gz", "signature": "$(sig "Disc Xplorer_macOS_x64_v$VERSION.app.tar.gz")" },
               "windows-x86_64": { "url": "$base/Disc.Xplorer_Windows_x64_v$VERSION.exe", "signature": "$(sig "Disc Xplorer_Windows_x64_v$VERSION.exe")" },
               "windows-aarch64": { "url": "$base/Disc.Xplorer_Windows_ARM_v$VERSION.exe", "signature": "$(sig "Disc Xplorer_Windows_ARM_v$VERSION.exe")" },
               "linux-x86_64": { "url": "$base/Disc.Xplorer_Linux_x64_v$VERSION.AppImage.tar.gz", "signature": "$(sig "Disc Xplorer_Linux_x64_v$VERSION.AppImage.tar.gz")" },

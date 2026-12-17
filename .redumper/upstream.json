@@ -6,10 +6,6 @@
       "name": "redumper-b780-macos-arm64.zip",
       "sha256": "e20b1f6f9e5a548ce799a1026a19cf37b2fba0121b2ead30101bd03e24c8289f"
     },
-    "macos-x64": {
-      "name": "redumper-b780-macos-x64.zip",
-      "sha256": "86998e1468a64db3f981929359830bc30fe22e7e2ce866cd80e9675dd327c526"
-    },
     "windows-x64": {
       "name": "redumper-b780-windows-x64.zip",
       "sha256": "ffc74f9cbb77b4b58beb895cfb414e42b6aafa47e8d7fed761b97fdd907262ec"

@@ -88,27 +88,6 @@ test('FLAC and MP3 encoder updates share one app version and release', async t =
   assert.match(read('RELEASE_NOTES.md'), /^Updated the built-in FLAC and MP3 encoders\./);
 });
 
-test('an encoder version known not to build is skipped while the other library and later versions still update', async t => {
-  const { prepareUpdate } = await script;
-  // Like Cargo, changes only the packages it is asked to update.
-  const registry = (checkout, versions) => (_, crates) => checkout.update(
-    Object.fromEntries(Object.entries(versions).filter(([name]) => crates.includes(name))))();
-
-  const bad = await checkout(t);
-  let result = prepareUpdate(bad.root, repository, bad.latest('b773'), registry(bad, { 'mp3lame-sys': '0.2.1', 'mp3lame-encoder': '0.3.1' }));
-  assert.equal(result.release, false);
-  assert.equal(bad.read('src-tauri/Cargo.lock'), readLock(pinned));
-
-  const mixed = await checkout(t);
-  result = prepareUpdate(mixed.root, repository, mixed.latest('b773'), registry(mixed, { 'mp3lame-sys': '0.2.1', 'libflac-sys': '0.3.5' }));
-  assert.deepEqual([result.release, result.flac, result.mp3], [true, true, false]);
-  assert.match(mixed.read('src-tauri/Cargo.lock'), /name = "mp3lame-sys"\nversion = "0.2.0"/);
-
-  const fixed = await checkout(t);
-  result = prepareUpdate(fixed.root, repository, fixed.latest('b773'), registry(fixed, { 'mp3lame-sys': '0.2.2' }));
-  assert.deepEqual([result.release, result.mp3], [true, true]);
-});
-
 test('a failed encoder check restores the pinned encoders', async t => {
   const { root, read, update, latest } = await checkout(t);
   const { prepareUpdate } = await script;

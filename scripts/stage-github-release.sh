@@ -35,10 +35,10 @@ uploaded=$(retry gh release view "$tag" --json isDraft,assets)
 jq -e '.isDraft' <<< "$uploaded" > /dev/null
 
 for suffix in \
-  "macOS_ARM_$tag.zip" "macOS_x64_$tag.zip" \
+  "macOS_ARM_$tag.zip" \
   "Windows_x64_$tag.exe" "Windows_ARM_$tag.exe" \
   "Linux_x64_$tag.AppImage" "Linux_ARM_$tag.AppImage" \
-  "macOS_ARM_$tag.app.tar.gz" "macOS_x64_$tag.app.tar.gz" \
+  "macOS_ARM_$tag.app.tar.gz" \
   "Linux_x64_$tag.AppImage.tar.gz" "Linux_ARM_$tag.AppImage.tar.gz" \
   latest.json; do
   asset="Disc Xplorer_$suffix"

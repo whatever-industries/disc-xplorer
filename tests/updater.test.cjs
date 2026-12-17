@@ -139,7 +139,7 @@ test('Windows updates use signed raw installers without requiring a ZIP decoder'
 test('published asset validation rejects a manifest with missing Windows installers', async () => {
   const { validateUpdaterManifest } = await import('../scripts/validate-updater-manifest.mjs');
   const suffixes = {
-    'darwin-aarch64': 'macOS_ARM_v2.0.15.app.tar.gz', 'darwin-x86_64': 'macOS_x64_v2.0.15.app.tar.gz',
+    'darwin-aarch64': 'macOS_ARM_v2.0.15.app.tar.gz',
     'windows-x86_64': 'Windows_x64_v2.0.15.exe', 'windows-aarch64': 'Windows_ARM_v2.0.15.exe',
     'linux-x86_64': 'Linux_x64_v2.0.15.AppImage.tar.gz', 'linux-aarch64': 'Linux_ARM_v2.0.15.AppImage.tar.gz',
   };

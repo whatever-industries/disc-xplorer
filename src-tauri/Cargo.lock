@@ -2718,9 +2718,9 @@ dependencies = [
 
 [[package]]
 name = "mp3lame-sys"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a01c8bcc75d256a40b8e3c8dfefbbebe704eef1615cab5025bf362ba2a55f0c0"
+checksum = "136782b3290b236e347af0397ae6a90459b53bf648cd25cc982bf4a027621101"
 dependencies = [
  "cc",
 ]
@@ -4871,7 +4871,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
