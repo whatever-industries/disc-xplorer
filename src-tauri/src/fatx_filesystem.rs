@@ -331,7 +331,8 @@ impl<F: Read + Seek> FatxFs<F> {
         let per_cluster = (part.bytes_per_cluster / DIRENT_SIZE) as usize;
         let mut out = Vec::new();
         for cl in chain {
-            let (data, _) = self.read_cluster(part, cl)?;
+            let (data, filled) = self.read_cluster(part, cl)?;
+            if filled < data.len() { crate::listing::damaged("The image ends inside this folder"); }
             let mut hit_end = false;
             for i in 0..per_cluster {
                 let off = i * DIRENT_SIZE as usize;
@@ -379,6 +380,7 @@ impl<F: Read + Seek> FatxFs<F> {
                 break;
             }
         }
+        crate::listing::rename_deleted(&mut out, |e| (&mut e.name, e.deleted));
         Ok(out)
     }
 

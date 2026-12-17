@@ -55,6 +55,7 @@ mod gcm_filesystem;
 mod gcz_reader;
 mod kryoflux;
 mod hfs_filesystem;
+mod listing;
 mod lindbergh;
 mod ird;
 mod nitro_filesystem;
@@ -636,7 +637,7 @@ fn detect_filesystems_raw(path: &Path) -> Vec<String> {
 // Returned by the data-track parsers for a disc whose tracks are all audio.
 const NO_DATA_TRACK: &str = "No data track found in CUE sheet";
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_disc_filesystems(image_path: String) -> Result<Vec<String>, String> {
     if needs_raw_volume(&image_path) {
         let mut raw = open_raw_volume(&image_path)?;
@@ -1491,7 +1492,7 @@ fn parse_gdi_for_data_track(gdi_path: &Path) -> Result<DataTrack, String> {
     Ok(tracks.swap_remove(root))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_gdi_tracks(gdi_path: String) -> Result<Vec<TrackInfo>, String> {
     let tracks: Vec<TrackInfo> = parse_gdi(Path::new(&gdi_path))?.into_iter().map(|t| TrackInfo {
         number: t.number,
@@ -1748,7 +1749,7 @@ fn get_cdi_track_list(path: &Path) -> Result<Vec<TrackInfo>, String> {
     Ok(tracks)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_cdi_tracks(cdi_path: String) -> Result<Vec<TrackInfo>, String> {
     get_cdi_track_list(Path::new(&cdi_path))
 }
@@ -1808,15 +1809,15 @@ impl CsoReader {
         let total_bytes = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
         let block_size  = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as u64;
         let align       = hdr[21];
-        if block_size == 0 { return Err("Invalid CSO: block_size=0".to_string()); }
-
-        let num_blocks = ((total_bytes + block_size - 1) / block_size) as usize;
-        let mut index = vec![0u32; num_blocks + 1];
-        let mut buf4 = [0u8; 4];
-        for entry in index.iter_mut() {
-            f.read_exact(&mut buf4).map_err(|e| format!("CSO index: {e}"))?;
-            *entry = u32::from_le_bytes(buf4);
+        if block_size == 0 || block_size > listing::MAX_BLOCK || align > 31 {
+            return Err("Invalid CSO: the header is damaged".to_string());
         }
+
+        let index_len = total_bytes.div_ceil(block_size).saturating_add(1).saturating_mul(4);
+        let index = listing::read_vec(&mut f, index_len).map_err(|e| format!("CSO index: {e}"))?
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
 
         Ok(CsoReader { file: f, codec, block_size, total_bytes, align, index, cache: None })
     }
@@ -1835,11 +1836,15 @@ impl CsoReader {
         let is_plain   = (entry & 0x8000_0000) != 0;
         let offset     = ((entry      & 0x7FFF_FFFF) as u64) << self.align;
         let next_off   = ((next_entry & 0x7FFF_FFFF) as u64) << self.align;
-        let comp_len   = (next_off - offset) as usize;
+        let comp_len   = next_off.checked_sub(offset).ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidData, format!("CSO index is damaged at block {block_idx}")))?;
 
+        // Alignment pads a block; nothing else makes it much larger than its contents.
+        if comp_len > self.block_size * 2 + (1u64 << self.align) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CSO index is damaged at block {block_idx}")));
+        }
         self.file.seek(SeekFrom::Start(offset))?;
-        let mut comp = vec![0u8; comp_len];
-        self.file.read_exact(&mut comp)?;
+        let comp = listing::read_vec(&mut self.file, comp_len)?;
 
         let block = if is_plain {
             comp
@@ -2240,7 +2245,7 @@ fn parse_b6t_dpm(b6t_path: &Path) -> Option<DpmData> {
 /// Return all DPM blocks for the given image file, or null if none present.
 /// For a disc emulator, call `sample_at(sector)` on the result to get the
 /// angular velocity at any sector (picks finest-resolution covering block).
-#[tauri::command]
+#[tauri::command(async)]
 fn get_dpm_data(image_path: String) -> Option<DpmData> {
     let path = Path::new(&image_path);
     let lower = image_path.to_lowercase();
@@ -2255,7 +2260,7 @@ fn get_dpm_data(image_path: String) -> Option<DpmData> {
 
 /// Look up the angular velocity sample for a single sector.
 /// Returns null if the image has no DPM or the sector is out of all block ranges.
-#[tauri::command]
+#[tauri::command(async)]
 fn get_dpm_for_sector(image_path: String, sector: u32) -> Option<u32> {
     get_dpm_data(image_path)?.sample_at(sector)
 }
@@ -2354,15 +2359,79 @@ fn get_mds_track_list(mds_path: &Path) -> Result<Vec<TrackInfo>, String> {
     Ok(tracks)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_mds_tracks(mds_path: String) -> Result<Vec<TrackInfo>, String> {
     get_mds_track_list(Path::new(&mds_path))
 }
 
 // ── CHD (Compressed Hunks of Data) support ─────────────────────────────────
 
+/// Open a CHD. The header is checked first, because the library reserves memory
+/// for as many hunks as it claims, and panics on some damaged data.
+fn open_chd_file(path: &Path) -> Result<Chd<BufReader<File>>, String> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
+    let mut h = [0u8; 80];
+    file.read_exact(&mut h).map_err(|e| format!("Cannot parse CHD: {e}"))?;
+    let be32 = |at: usize| u32::from_be_bytes(h[at..at + 4].try_into().unwrap()) as u64;
+    let (hunk_size, hunks) = match be32(12) {
+        5 => (be32(56), u64::from_be_bytes(h[32..40].try_into().unwrap()) / be32(56).max(1)),
+        4 => (be32(44), be32(24)),
+        3 => (be32(76), be32(24)),
+        _ => (1, 0),
+    };
+    if hunk_size == 0 || hunk_size > 64 << 20 || hunks > 1 << 26 {
+        return Err("Cannot parse CHD: the header is damaged".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| format!("Cannot open CHD: {e}"))?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Chd::open(BufReader::new(file), None)))
+        .map_err(|_| "Cannot parse CHD: the file is damaged".to_string())?
+        .map_err(|e| format!("Cannot parse CHD: {e}"))
+}
+
+/// A CHD's contents as a byte stream. The library panics on some damaged hunks;
+/// here they are read errors like any other.
+struct ChdStream {
+    inner: ChdReader<BufReader<File>>,
+    len: u64,
+    pos: u64,
+}
+
+impl ChdStream {
+    fn new(chd: Chd<BufReader<File>>) -> Self {
+        let len = chd.header().logical_bytes();
+        ChdStream { inner: ChdReader::new(chd), len, pos: 0 }
+    }
+
+    fn guard<T>(&mut self, f: impl FnOnce(&mut ChdReader<BufReader<File>>) -> io::Result<T>) -> io::Result<T> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut self.inner)))
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::InvalidData, "this part of the CHD is damaged")))
+    }
+}
+
+impl Read for ChdStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.guard(|r| r.read(buf))?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for ChdStream {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        // The library counts `Current` from the start of the hunk, so it is
+        // only ever given absolute positions.
+        let to = match from {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+        }.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
+        self.pos = self.guard(|r| r.seek(SeekFrom::Start(to)))?;
+        Ok(self.pos)
+    }
+}
+
 struct ChdSectorReader {
-    reader: ChdReader<BufReader<File>>,
+    reader: ChdStream,
     stride: u64,
     user_data_offset: u64,
     track_byte_start: u64,
@@ -2412,15 +2481,13 @@ fn chd_stride(hunk_size: u64, unit_b: u64) -> u64 {
 }
 
 fn open_chd(path: &Path) -> Result<ChdSectorReader, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
-    let chd = Chd::open(BufReader::new(file), None)
-        .map_err(|e| format!("Cannot parse CHD: {e}"))?;
+    let chd = open_chd_file(path)?;
 
     let stride = chd_stride(
         chd.header().hunk_size() as u64,
         chd.header().unit_bytes() as u64,
     );
-    let mut reader = ChdReader::new(chd);
+    let mut reader = ChdStream::new(chd);
 
     if stride == 2048 {
         return Ok(ChdSectorReader { reader, stride: 2048, user_data_offset: 0, track_byte_start: 0 });
@@ -2454,9 +2521,7 @@ fn open_chd(path: &Path) -> Result<ChdSectorReader, String> {
 /// subcode) but drops to 2352 when the dump kept no subcode, so it is taken from
 /// the header rather than assumed.
 fn chd_track_table(path: &Path) -> Result<(Vec<chd_cue::ChdTrack>, u64), String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
-    let mut chd = Chd::open(BufReader::new(file), None)
-        .map_err(|e| format!("Cannot parse CHD: {e}"))?;
+    let mut chd = open_chd_file(path)?;
     let frame_bytes = chd_stride(
         chd.header().hunk_size() as u64,
         chd.header().unit_bytes() as u64,
@@ -2466,7 +2531,8 @@ fn chd_track_table(path: &Path) -> Result<(Vec<chd_cue::ChdTrack>, u64), String>
     }
 
     use chd::metadata::{KnownMetadata, MetadataTag};
-    let refs: Vec<_> = chd.metadata_refs().collect();
+    // Damaged metadata can point back at itself.
+    let refs: Vec<_> = chd.metadata_refs().take(4096).collect();
     let mut entries = Vec::new();
     for r in refs {
         if !KnownMetadata::is_cdrom(r.metatag()) {
@@ -2647,7 +2713,7 @@ fn dismount_windows_image(image_path: &str) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn mount_disc_image(
     image_path: String,
     state: tauri::State<MountedImages>,
@@ -2857,7 +2923,7 @@ fn cdemu_device_for_slot(slot: &str) -> Option<String> {
     None
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn unmount_disc_image(
     device: String,
     state: tauri::State<MountedImages>,
@@ -2946,7 +3012,7 @@ fn get_platform() -> &'static str {
 
 // ── CDemu installation helpers (Linux) ───────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 fn check_cdemu_installed() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -3041,7 +3107,7 @@ fn cdemu_install_args() -> Option<(String, Vec<String>)> {
     None
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn install_cdemu() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
@@ -3158,7 +3224,7 @@ struct Ps3IsoInfo {
 /// Detect whether `path` is a PS3 disc image, its encryption state, and whether
 /// a sibling key file is present. Always returns a value; `is_ps3` is false when
 /// the file is not a recognizable PS3 image.
-#[tauri::command]
+#[tauri::command(async)]
 fn ps3_iso_info(path: String) -> Ps3IsoInfo {
     let p = Path::new(&path);
     match ps3::detect(p) {
@@ -3535,7 +3601,7 @@ fn resolve_sources(
 }
 
 /// Work out what a batch would do, before doing any of it.
-#[tauri::command]
+#[tauri::command(async)]
 fn plan_batch_conversion(
     sources: Vec<String>,
     output: String,
@@ -4021,7 +4087,7 @@ pub struct BatchExtractPlan {
 }
 
 /// Work out what a batch extraction would do, before doing any of it.
-#[tauri::command]
+#[tauri::command(async)]
 fn plan_batch_extraction(
     sources: Vec<String>,
     output: String,
@@ -4159,7 +4225,7 @@ fn plan_batch_extraction(
 
 /// Return Ok(()) if the volume holding `out_path` has room for `needed` bytes,
 /// otherwise an error describing the shortfall.
-#[tauri::command]
+#[tauri::command(async)]
 fn ps3_check_space(out_path: String, needed: u64) -> Result<(), String> {
     let p = Path::new(&out_path);
     match ps3::available_space(p) {
@@ -4242,7 +4308,7 @@ struct WiiuConvInfo {
     has_key: bool,   // sibling .key present — GM decryption / file-tree extraction available
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn wiiu_conv_info(path: String) -> WiiuConvInfo {
     let p = Path::new(&path);
     let lower = path.to_lowercase();
@@ -4397,10 +4463,8 @@ async fn convert_image(
                     ));
                 }
             }
-            let file = File::open(&in_pb).map_err(|e| format!("Cannot open CHD: {e}"))?;
-            let chd = Chd::open(BufReader::new(file), None)
-                .map_err(|e| format!("Cannot parse CHD: {e}"))?;
-            let mut reader = ChdReader::new(chd);
+            let chd = open_chd_file(&in_pb)?;
+            let mut reader = ChdStream::new(chd);
             chd_cue::extract(
                 &mut reader, &tracks, frame_bytes, &out_pb, per_track, overwrite, &cancel,
                 |done, total| {
@@ -4637,7 +4701,7 @@ fn claim_sector_view_params(
     store.0.lock().unwrap().remove(window.label())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn emulate_drive(
     image_path: String,
     state: tauri::State<EmulatedDrives>,
@@ -4691,7 +4755,7 @@ fn emulate_drive(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn eject_emulated_drive(
     slot: String,
     state: tauri::State<EmulatedDrives>,
@@ -4753,7 +4817,7 @@ struct RawCueTrack {
     session: u32,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 // The `flush!` macro resets cur_index00/cur_lba after each track; the reset on
 // the final flush is intentionally never read.
 #[allow(unused_assignments)]
@@ -4914,9 +4978,7 @@ fn read_sector_impl(image_path: &str, lba: u64) -> Result<SectorData, String> {
         let track = parse_gdi_for_data_track(path)?;
         (track.bin_path, track.stride, track.user_data_offset, track.track_offset)
     } else if lower.ends_with(".chd") {
-        let file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
-        let chd = Chd::open(BufReader::new(file), None)
-            .map_err(|e| format!("Cannot parse CHD: {e}"))?;
+        let chd = open_chd_file(path)?;
         let stride = chd_stride(chd.header().hunk_size() as u64, chd.header().unit_bytes() as u64);
         let logical_bytes = chd.header().logical_bytes();
         let total_sectors = if stride > 0 { logical_bytes / stride } else { 0 };
@@ -4924,7 +4986,7 @@ fn read_sector_impl(image_path: &str, lba: u64) -> Result<SectorData, String> {
         if lba >= total_sectors {
             return Err(format!("Sector {lba} out of range (0–{})", total_sectors - 1));
         }
-        let mut reader = ChdReader::new(chd);
+        let mut reader = ChdStream::new(chd);
         reader.seek(SeekFrom::Start(lba * stride)).map_err(|e| format!("Seek error: {e}"))?;
         let mut bytes = vec![0u8; stride as usize];
         reader.read_exact(&mut bytes).map_err(|e| format!("Read error: {e}"))?;
@@ -5105,7 +5167,7 @@ fn read_sector_impl(image_path: &str, lba: u64) -> Result<SectorData, String> {
     Ok(SectorData { bytes, sector_size: sector_size as u32, user_data_offset: user_data_offset as u32, total_sectors, lba })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_sector(image_path: String, lba: u64) -> Result<SectorData, String> {
     read_sector_impl(&image_path, lba)
 }
@@ -5427,7 +5489,7 @@ struct DamagedMap {
     ranges: Vec<(u32, u32)>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn disc_damaged_lba_ranges(image_path: String) -> DamagedMap {
     let Some(tracks) = raw_sync_geometry(&image_path) else {
         return DamagedMap { total_sectors: 0, ranges: vec![] };
@@ -5477,7 +5539,7 @@ fn disc_damaged_lba_ranges(image_path: String) -> DamagedMap {
 }
 
 // Write text content to a path (for exporting a file-list catalog).
-#[tauri::command]
+#[tauri::command(async)]
 fn write_text_file(dest_path: String, content: String) -> Result<(), String> {
     std::fs::write(&dest_path, content).map_err(|e| format!("Cannot write {dest_path}: {e}"))
 }
@@ -5616,15 +5678,13 @@ async fn export_sector_range(
     // ── compressed / special-reader formats ──────────────────────────────────
 
     if lower.ends_with(".chd") {
-        let file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
-        let chd = Chd::open(BufReader::new(file), None)
-            .map_err(|e| format!("Cannot parse CHD: {e}"))?;
+        let chd = open_chd_file(path)?;
         let stride = chd_stride(chd.header().hunk_size() as u64, chd.header().unit_bytes() as u64);
         let total = if stride > 0 { chd.header().logical_bytes() / stride } else { 0 };
         if lba_end >= total {
             return Err(format!("LBA {lba_end} out of range (0–{})", total.saturating_sub(1)));
         }
-        let mut reader = ChdReader::new(chd);
+        let mut reader = ChdStream::new(chd);
         let mut buf = vec![0u8; stride as usize];
         for lba in lba_start..=lba_end {
             reader.seek(SeekFrom::Start(lba * stride))
@@ -6068,7 +6128,7 @@ fn encode_audio_mp3(mut src: impl Read, total_bytes: u64, dest_path: &Path) -> R
 }
 
 /// Read the CD-TEXT recorded in an image's CUE sheet or its sidecar.
-#[tauri::command]
+#[tauri::command(async)]
 fn disc_cdtext(image_path: String, last_track: Option<u8>) -> cdtext::CdText {
     let lower = image_path.to_lowercase();
     if lower.ends_with(".cue") {
@@ -6078,7 +6138,7 @@ fn disc_cdtext(image_path: String, last_track: Option<u8>) -> cdtext::CdText {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_audio_track(
     cue_path: String,
     track_number: u32,
@@ -6161,7 +6221,7 @@ fn image_audio_tracks(path: String) -> Result<Vec<TrackInfo>, String> {
 
 // Decode an audio track to WAV bytes for in-app playback (returned as a raw IPC
 // response so the webview can wrap it in a Blob).
-#[tauri::command]
+#[tauri::command(async)]
 fn audio_track_wav(
     cue_path: String,
     track_number: u32,
@@ -6240,7 +6300,7 @@ fn scan_optical_nodes() -> Result<Vec<(String, String)>, String> {
 }
 
 #[cfg(target_os = "macos")]
-#[tauri::command]
+#[tauri::command(async)]
 fn list_optical_drives() -> Result<Vec<DriveInfo>, String> {
     let profiler = Command::new("system_profiler")
         .args(["SPDiscBurningDataType", "-json"]).output()
@@ -6283,7 +6343,7 @@ fn list_optical_drives() -> Result<Vec<DriveInfo>, String> {
 // Query optical drives via PowerShell Get-CimInstance Win32_CDROMDrive.
 // Each drive exposes: Name, Drive (letter e.g. "D:"), VolumeName, MediaLoaded.
 #[cfg(target_os = "windows")]
-#[tauri::command]
+#[tauri::command(async)]
 fn list_optical_drives() -> Result<Vec<DriveInfo>, String> {
     // Force UTF-8 output so non-ASCII volume names survive the pipe.
     let script = r#"
@@ -6355,7 +6415,7 @@ if ($drives -eq $null) { '[]' } else { $drives | ConvertTo-Json -Compress }
 // Uses the raw /dev/srN device path for sector-level access; mount point is
 // kept for informational use. SIZE field is used for reliable disc detection.
 #[cfg(target_os = "linux")]
-#[tauri::command]
+#[tauri::command(async)]
 fn list_optical_drives() -> Result<Vec<DriveInfo>, String> {
     // -d: list devices without children (avoids partition sub-entries).
     // SIZE is non-zero when media is present; 0B/empty when drive is empty.
@@ -6425,7 +6485,7 @@ fn list_optical_drives() -> Result<Vec<DriveInfo>, String> {
 
 // ── Disc ejection ─────────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 fn eject_disc(path: String, dump_state: tauri::State<'_, RedumperDumpState>) -> Result<(), String> {
     if dump_state.reserves(&path) {
         return Err("This drive is reserved by the running dump. Stop the dump before ejecting it.".into());
@@ -6536,8 +6596,12 @@ fn collect_entries<T: ISO9660Reader>(fs: &ISO9660<T>, dir_path: &str, ns: NameSp
     // "more to follow" on all but the last. While that is open, this holds the
     // file being continued and where it was listed (None if it was skipped).
     let mut continued: Option<(String, u16, bool, Option<usize>)> = None;
+    let mut damage = None;
     for item in dir.contents() {
-        let item = item.map_err(|e| format!("Read error: {e}"))?;
+        let item = match item {
+            Ok(item) => item,
+            Err(e) => { damage.get_or_insert(format!("Read error: {e}")); continue; }
+        };
         let mut name = item.identifier().to_string();
         let open = continued.take();
         if matches!(name.as_str(), "\0" | "\x01" | "." | "..") { continue; }
@@ -6600,7 +6664,11 @@ fn collect_entries<T: ISO9660Reader>(fs: &ISO9660<T>, dir_path: &str, ns: NameSp
         if !seen.insert((name.clone(), lba)) { continue; }
         entries.push(DiscEntry { name, is_dir, lba, size, size_bytes: size, modified, deleted: false, is_xa });
     }
-    Ok(entries)
+    match damage {
+        Some(e) if entries.is_empty() => Err(e),
+        Some(e) => { listing::damaged(e); Ok(entries) }
+        None => Ok(entries),
+    }
 }
 
 // Resolve a ".[R]" path to its ISO9660 associated-file (resource fork) record.
@@ -6617,7 +6685,7 @@ fn open_resource_fork<T: ISO9660Reader>(fs: &ISO9660<T>, base_path: &str, ns: Na
         _ => return Err(format!("Directory not found: {dir_path}")),
     };
     for item in dir.contents() {
-        let item = item.map_err(|e| format!("Read error: {e}"))?;
+        let Ok(item) = item else { continue };
         if item.header().file_flags.bits() & 0x04 == 0 { continue; }
         if !item.identifier().eq_ignore_ascii_case(fname) { continue; }
         if let DirectoryEntry::File(f) = item { return Ok(f); }
@@ -6934,15 +7002,20 @@ fn enumerate_tree<F: ExtractFs>(
     dest_root: &Path,
     dirs: &mut Vec<(PathBuf, String)>,
     files: &mut Vec<ExtractItem>,
-    depth: u32,
+    parents: &mut Vec<u32>,
 ) -> Result<(), String> {
     job.check_cancelled()?;
+    let depth = parents.len();
     if depth > 128 {
         job.fail(src_dir, "Folders are nested too deeply".to_string());
         return Ok(());
     }
     let base = src_dir.trim_end_matches('/');
-    let entries = match fs.ls(src_dir) {
+    let (entries, damage) = listing::watch(|| fs.ls(src_dir));
+    if let Some(e) = damage {
+        job.fail(src_dir, format!("Part of this folder could not be read: {e}"));
+    }
+    let entries = match entries {
         Ok(entries) => entries,
         // Only the folder the user asked for has to be readable.
         Err(e) if depth > 0 => {
@@ -6959,8 +7032,16 @@ fn enumerate_tree<F: ExtractFs>(
         let child_src = format!("{base}/{}", e.name);
         let child_dest = dest_root.join(sanitize_component(&e.name));
         if e.is_dir {
+            // Damage, or a copy-protection trick. Following it would copy the
+            // same files again at every level. 0 means the format has no LBA.
+            if e.lba != 0 && parents.contains(&e.lba) {
+                job.fail(&child_src, "This folder leads back to one it is inside".to_string());
+                continue;
+            }
             dirs.push((child_dest.clone(), e.modified));
-            enumerate_tree(fs, job, &child_src, &child_dest, dirs, files, depth + 1)?;
+            parents.push(e.lba);
+            enumerate_tree(fs, job, &child_src, &child_dest, dirs, files, parents)?;
+            parents.pop();
         } else {
             files.push(ExtractItem { src: child_src, dest: child_dest, modified: e.modified });
         }
@@ -6979,7 +7060,7 @@ fn extract_dir_tree<F: ExtractFs>(
 
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    enumerate_tree(&mut fs, job, src_dir, &dest_root, &mut dirs, &mut files, 0)?;
+    enumerate_tree(&mut fs, job, src_dir, &dest_root, &mut dirs, &mut files, &mut Vec::new())?;
 
     // Recreate the directory skeleton first so empty directories survive.
     for (d, _) in &dirs {
@@ -7183,6 +7264,9 @@ fn el_torito_extract_dir(track: &DataTrack, dest_dir: &str, job: &mut ExtractJob
     Ok(())
 }
 
+// Room for all 65,535 folders a path table can number, at the longest names.
+const MAX_PATH_TABLE_SECTORS: u64 = 8448;
+
 // Reconstruct directory full paths from the ISO 9660 Type-L Path Table. Returns
 // (full_path, extent_lba) for every directory, root first.
 fn parse_path_table(f: &mut File, track: &DataTrack) -> Result<Vec<(String, u32)>, String> {
@@ -7192,12 +7276,15 @@ fn parse_path_table(f: &mut File, track: &DataTrack) -> Result<Vec<(String, u32)
     if pt_size == 0 { return Ok(Vec::new()); }
 
     let n_sectors = pt_size.div_ceil(2048) as u64;
-    let mut data = Vec::with_capacity(pt_size);
-    for i in 0..n_sectors {
-        let s = read_track_logical(f, track, pt_lba as u64 + i)
-            .ok_or("Cannot read path table")?;
-        data.extend_from_slice(&s);
+    let mut data = Vec::new();
+    for i in 0..n_sectors.min(MAX_PATH_TABLE_SECTORS) {
+        match read_track_logical(f, track, pt_lba as u64 + i) {
+            Some(s) => data.extend_from_slice(&s),
+            None if i == 0 => return Err("Cannot read path table".into()),
+            None => break,
+        }
     }
+    if data.len() < pt_size { listing::damaged("The path table is cut short"); }
     data.truncate(pt_size);
 
     // Path table records are 1-indexed; index 1 is the root.
@@ -7231,12 +7318,14 @@ fn parse_path_table(f: &mut File, track: &DataTrack) -> Result<Vec<(String, u32)
     for idx in 1..names.len() {
         let mut parts: Vec<&str> = Vec::new();
         let mut cur = idx;
-        let mut guard = 0;
-        while cur > 1 && guard < names.len() {
+        while cur > 1 {
             parts.push(&names[cur]);
             cur = parents[cur] as usize;
-            guard += 1;
-            if cur == 0 || cur >= names.len() { break; }
+            // Damaged parents can form a loop, or name a folder that isn't there.
+            if cur == 0 || cur >= names.len() || parts.len() > 128 {
+                listing::damaged("The path table is damaged");
+                break;
+            }
         }
         parts.reverse();
         let full = if parts.is_empty() { "/".to_string() } else { format!("/{}", parts.join("/")) };
@@ -7392,12 +7481,10 @@ fn open_threedo_fs(track: &DataTrack) -> Result<threedo_filesystem::ThreeDOFs<Fi
     threedo_filesystem::ThreeDOFs::new(bin, track.track_offset, track.user_data_offset, stride)
 }
 
-fn open_threedo_chd(path: &Path) -> Result<threedo_filesystem::ThreeDOFs<ChdReader<BufReader<File>>>, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
-    let chd = Chd::open(BufReader::new(file), None)
-        .map_err(|e| format!("Cannot parse CHD: {e}"))?;
+fn open_threedo_chd(path: &Path) -> Result<threedo_filesystem::ThreeDOFs<ChdStream>, String> {
+    let chd = open_chd_file(path)?;
     let stride = chd_stride(chd.header().hunk_size() as u64, chd.header().unit_bytes() as u64);
-    let mut reader = ChdReader::new(chd);
+    let mut reader = ChdStream::new(chd);
 
     let mut track_byte_start = 0u64;
     let mut udo = if stride == 2048 { 0u64 } else { 16u64 };
@@ -7428,11 +7515,9 @@ fn open_gcm_fs(track: &DataTrack) -> Result<gcm_filesystem::GcmFs<File>, String>
     gcm_filesystem::GcmFs::new(bin, track.track_offset)
 }
 
-fn open_gcm_chd(path: &Path) -> Result<gcm_filesystem::GcmFs<ChdReader<BufReader<File>>>, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
-    let chd = Chd::open(BufReader::new(file), None)
-        .map_err(|e| format!("Cannot parse CHD: {e}"))?;
-    let reader = ChdReader::new(chd);
+fn open_gcm_chd(path: &Path) -> Result<gcm_filesystem::GcmFs<ChdStream>, String> {
+    let chd = open_chd_file(path)?;
+    let reader = ChdStream::new(chd);
     gcm_filesystem::GcmFs::new(reader, 0)
 }
 
@@ -7558,9 +7643,12 @@ struct WiiUFst {
 impl WiiUFst {
     fn name(&self, idx: usize) -> &str {
         let off = self.entries[idx].name_off as usize;
-        let end = self.string_table[off..].iter().position(|&b| b == 0)
-            .map(|p| off + p).unwrap_or(self.string_table.len());
-        std::str::from_utf8(&self.string_table[off..end]).unwrap_or("?")
+        let Some(rest) = self.string_table.get(off..) else {
+            listing::damaged("The file table is damaged");
+            return "?";
+        };
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..end]).unwrap_or("?")
     }
 
     fn is_dir(&self, idx: usize) -> bool {
@@ -7595,8 +7683,10 @@ impl WiiUFst {
         let mut i = dir_idx + 1;
         while i < end && i < self.entries.len() {
             result.push(i);
-            if self.is_dir(i) { i = self.entries[i].size as usize; }
-            else               { i += 1; }
+            let next = if self.is_dir(i) { self.entries[i].size as usize } else { i + 1 };
+            // A damaged folder can claim to end before it starts.
+            if next <= i { listing::damaged("The file table is damaged"); }
+            i = next.max(i + 1);
         }
         result
     }
@@ -7718,7 +7808,7 @@ fn wiiu_gm_read_at<R: Read + Seek + ?Sized>(
     title_key: &[u8; 16],
 ) -> io::Result<Vec<u8>> {
     const CHUNK: u64 = 0x10000;
-    let mut result = Vec::with_capacity(size as usize);
+    let mut result = Vec::with_capacity(size.min(16 << 20) as usize);
     let mut remaining = size;
     let mut cur = disc_off;
     while remaining > 0 {
@@ -7774,7 +7864,7 @@ fn wiiu_content_read<R: Read + Seek + ?Sized>(
         let mut iv = [0u8; 16];
         iv[0] = (iv_index >> 8) as u8;
         iv[1] = (iv_index & 0xff) as u8;
-        let mut result = Vec::with_capacity(size as usize);
+        let mut result = Vec::with_capacity(size.min(16 << 20) as usize);
         let mut remaining = size;
         let mut cur = logical_off;
         while remaining > 0 {
@@ -7795,7 +7885,7 @@ fn wiiu_content_read<R: Read + Seek + ?Sized>(
     }
 
     // Hashed layout: walk block by block over the requested logical range.
-    let mut result = Vec::with_capacity(size as usize);
+    let mut result = Vec::with_capacity(size.min(16 << 20) as usize);
     let mut remaining = size;
     let mut cur = logical_off;
     while remaining > 0 {
@@ -8087,7 +8177,7 @@ fn wiiu_read_at<R: Read + Seek + ?Sized>(
     title_key: Option<&[u8; 16]>,
 ) -> io::Result<Vec<u8>> {
     const WSECTOR: u64 = 0x8000;
-    let mut result = Vec::with_capacity(size as usize);
+    let mut result = Vec::with_capacity(size.min(16 << 20) as usize);
     let mut remaining = size;
     let mut cur = disc_off;
     while remaining > 0 {
@@ -8731,13 +8821,9 @@ impl UifReader {
 
         // Compressed entry table follows; size field includes the ver+num fields (8 bytes).
         let comp_size = blhr_size.saturating_sub(8);
-        let mut comp_data = vec![0u8; comp_size];
-        f.read_exact(&mut comp_data).map_err(|e| format!("UIF BLHR data: {e}"))?;
+        let comp_data = listing::read_vec(&mut f, comp_size as u64).map_err(|e| format!("UIF BLHR data: {e}"))?;
 
-        let expected_raw = num_entries * 24;
-        let mut raw = vec![0u8; expected_raw];
-        ZlibDecoder::new(&comp_data[..])
-            .read_exact(&mut raw)
+        let raw = listing::read_vec(&mut ZlibDecoder::new(&comp_data[..]), num_entries as u64 * 24)
             .map_err(|e| format!("UIF BLHR decompress: {e}"))?;
 
         let entries: Vec<BlhrEntry> = raw.chunks_exact(24).map(|e| BlhrEntry {
@@ -8752,25 +8838,28 @@ impl UifReader {
     }
 
     pub fn total_sectors(&self) -> u64 {
-        self.entries.last().map(|e| (e.sector + e.size) as u64).unwrap_or(0)
+        self.entries.last().map(|e| e.sector as u64 + e.size as u64).unwrap_or(0)
     }
 
     fn find_entry(&self, lba: u64) -> Option<usize> {
         let lba32 = lba as u32;
-        self.entries.iter().position(|e| lba32 >= e.sector && lba32 < e.sector + e.size)
+        self.entries.iter().position(|e| lba32 >= e.sector && lba32 - e.sector < e.size)
     }
 
     fn load_entry(&mut self, idx: usize) -> io::Result<()> {
         if self.cache.as_ref().map_or(false, |(i, _)| *i == idx) { return Ok(()); }
         let e = &self.entries[idx];
         self.file.seek(SeekFrom::Start(e.offset))?;
-        let mut comp = vec![0u8; e.zsize as usize];
-        self.file.read_exact(&mut comp)?;
+        let comp = listing::read_vec(&mut self.file, e.zsize as u64)?;
+        let out_size = e.size as u64 * self.sector_size as u64;
+        if out_size > listing::MAX_BLOCK {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "UIF: block size is damaged"));
+        }
+        let out_size = out_size as usize;
         let block = match e.typ {
             1 => comp, // raw/uncompressed
-            3 => vec![0u8; (e.size * self.sector_size) as usize], // zero-fill
+            3 => vec![0u8; out_size], // zero-fill
             _ => {
-                let out_size = (e.size * self.sector_size) as usize;
                 let mut out = vec![0u8; out_size];
                 ZlibDecoder::new(&comp[..])
                     .read_exact(&mut out)
@@ -9009,11 +9098,9 @@ fn open_xdvdfs_fs(track: &DataTrack) -> Result<xdvdfs_filesystem::XDVDFSFs<File>
     xdvdfs_filesystem::XDVDFSFs::new(bin, track.track_offset)
 }
 
-fn open_xdvdfs_chd(path: &Path) -> Result<xdvdfs_filesystem::XDVDFSFs<ChdReader<BufReader<File>>>, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open CHD: {e}"))?;
-    let chd = Chd::open(BufReader::new(file), None)
-        .map_err(|e| format!("Cannot parse CHD: {e}"))?;
-    let reader = ChdReader::new(chd);
+fn open_xdvdfs_chd(path: &Path) -> Result<xdvdfs_filesystem::XDVDFSFs<ChdStream>, String> {
+    let chd = open_chd_file(path)?;
+    let reader = ChdStream::new(chd);
     xdvdfs_filesystem::XDVDFSFs::new(reader, 0)
 }
 
@@ -9106,7 +9193,21 @@ fn detect_track_fs(track: &DataTrack, filesystem: &Option<String>) -> TrackFs {
 
 
 
+#[derive(Serialize)]
+struct FolderListing {
+    entries: Vec<DiscEntry>,
+    /// Why part of the folder is missing, when it is damaged.
+    damage: Option<String>,
+}
+
 #[tauri::command]
+async fn list_folder(image_path: String, dir_path: String, filesystem: Option<String>, show_resource_forks: bool) -> Result<FolderListing, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (entries, damage) = listing::watch(|| list_disc_contents(image_path, dir_path, filesystem, show_resource_forks));
+        Ok(FolderListing { entries: entries?, damage })
+    }).await.map_err(|e| format!("Cannot read this folder: {e}"))?
+}
+
 fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<String>, show_resource_forks: bool) -> Result<Vec<DiscEntry>, String> {
     let path = image_path.as_str();
     if let Some(volume) = lindbergh::select(Path::new(path), filesystem.as_deref())? {
@@ -9558,10 +9659,9 @@ fn scan_latest_entry<F: ExtractFs>(
             report.scan_limit_reached = true;
             break;
         }
-        let Ok(list) = fs.ls(&dir) else {
-            report.unreadable_directories += 1;
-            continue;
-        };
+        let (list, damage) = listing::watch(|| fs.ls(&dir));
+        if damage.is_some() || list.is_err() { report.unreadable_directories += 1; }
+        let Ok(list) = list else { continue };
         for e in list {
             if matches!(e.name.as_str(), "" | "." | "..") {
                 continue;
@@ -9609,7 +9709,7 @@ fn scan_track_dates(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn disc_date_report(image_path: String, filesystem: Option<String>) -> Result<DateReport, String> {
     let lower = image_path.to_lowercase();
     let path = Path::new(&image_path);
@@ -9792,7 +9892,7 @@ impl<F: std::io::Read + std::io::Seek> ThreeDoSigned for threedo_filesystem::Thr
 /// Whether a 3DO disc was signed, for the path bar. The result is the label,
 /// optionally followed by "|<n>" giving how many payload signatures verified.
 /// Empty for every other disc.
-#[tauri::command]
+#[tauri::command(async)]
 fn threedo_signature_status(image_path: String, filesystem: Option<String>) -> String {
     // A data-only cue is opened without naming a filesystem, and every 3DO disc
     // here is exactly that, so detect rather than give up when none is passed.
@@ -9841,7 +9941,7 @@ fn set_hfs_encoding(mode: u8) {
     hfs_filesystem::ENCODING_OVERRIDE.store(mode, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn disc_volume_label(image_path: String, filesystem: Option<String>) -> String {
     let path = Path::new(&image_path);
     if let Ok(Some(volume)) = lindbergh::select(path, filesystem.as_deref()) { return volume.id; }
@@ -9888,7 +9988,7 @@ fn disc_volume_label(image_path: String, filesystem: Option<String>) -> String {
 // ask how to handle them rather than silently picking a width. Only the ISO 9660
 // lister reports `is_xa`, so other filesystems correctly yield zero and are never
 // prompted. One sector is read per file, which is affordable on an explicit action.
-#[tauri::command]
+#[tauri::command(async)]
 fn count_xa_files(image_path: String, dir_path: String, filesystem: Option<String>) -> u32 {
     let mut count = 0u32;
     let mut scanned = 0u32;
@@ -9918,7 +10018,7 @@ fn count_xa_files(image_path: String, dir_path: String, filesystem: Option<Strin
 
 // If a .bin belongs to a cue sheet in the same folder, return that .cue so the
 // app can open the whole disc (all tracks) instead of one bare track file.
-#[tauri::command]
+#[tauri::command(async)]
 fn find_cue_for_bin(bin_path: String) -> Option<String> {
     let p = Path::new(&bin_path);
     if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin")) {
@@ -9986,6 +10086,9 @@ fn extract_to_preview(image_path: String, file_path: String, filesystem: Option<
             let _ = fs::set_permissions(&dest, p);
         }
     }
+    // This thread may have run an extraction with other settings before.
+    APPLE_DOUBLE.with(|c| c.set(false));
+    XA_MODE.with(|c| c.set(XA_CONTENT));
     extract_single_file(image_path, file_path, dest.to_string_lossy().into_owned(), filesystem)?;
     if readonly {
         if let Ok(meta) = fs::metadata(&dest) {
@@ -9999,7 +10102,7 @@ fn extract_to_preview(image_path: String, file_path: String, filesystem: Option<
 
 // Extract a file to a temp location, mark it read-only, and open it with the
 // system's default application.
-#[tauri::command]
+#[tauri::command(async)]
 fn open_file_preview(app: tauri::AppHandle, image_path: String, file_path: String, filesystem: Option<String>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let dest = extract_to_preview(image_path, file_path, filesystem, true)?;
@@ -10010,7 +10113,7 @@ fn open_file_preview(app: tauri::AppHandle, image_path: String, file_path: Strin
 
 // Extract a nested disc image to a temp location and return its path so the
 // frontend can open it in Disc Xplorer itself.
-#[tauri::command]
+#[tauri::command(async)]
 fn extract_nested_image(image_path: String, file_path: String, filesystem: Option<String>) -> Result<String, String> {
     let dest = extract_to_preview(image_path, file_path, filesystem, false)?;
     Ok(dest.to_string_lossy().into_owned())
@@ -10578,7 +10681,7 @@ pub fn run() {
         })
         .manage(ctdb::Jobs::default())
         .invoke_handler(tauri::generate_handler![
-            list_disc_contents, save_file, save_directory,
+            list_folder, save_file, save_directory,
             entry_tools::sector_location, entry_tools::calculate_file_hashes, entry_tools::cancel_file_hashes,
             get_cue_tracks, get_gdi_tracks, save_audio_track, save_tagged_audio_track, disc_cdtext, list_optical_drives,
             audio_export::save_browse_audio_tracks, audio_export::save_flac_album,
@@ -11999,8 +12102,7 @@ mod chd_real_disc_tests {
         fs::create_dir_all(&dir).unwrap();
         let out_cue = dir.join("Disc.cue");
 
-        let file = File::open(&chd).unwrap();
-        let mut reader = ChdReader::new(Chd::open(BufReader::new(file), None).unwrap());
+        let mut reader = ChdStream::new(open_chd_file(Path::new(&chd)).unwrap());
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let per_track = std::env::var("DX_PER_TRACK").is_ok();
         chd_cue::extract(&mut reader, &tracks, frame_bytes, &out_cue, per_track, false, &cancel, |_, _| {}).unwrap();
@@ -12390,3 +12492,5 @@ mod sector_compare_tests;
 mod date_report_tests;
 #[cfg(test)]
 mod multi_track_tests;
+#[cfg(test)]
+mod damaged_disc_tests;

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use crate::DiscEntry;
+use crate::{listing, DiscEntry};
 use iso9660::{DirectoryEntry, ISO9660};
 
 const SECTOR_RAW: u64 = 2352;
@@ -21,6 +21,13 @@ const TAG_EXT_FILE_ENTRY: u16 = 266;
 const ALLOC_EXTENT_HEADER: usize = 24;
 
 const FILE_TYPE_VAT: u8 = 248;
+
+// Limits that only a damaged disc reaches.
+const MAX_BAD_SECTORS: u32 = 16;
+const MAX_DIRECTORY: usize = 256 * 1024 * 1024;
+const MAX_DESCRIPTOR_SECTORS: u64 = 1024;
+
+type Extent = (Option<(u64, u16)>, u64);
 
 pub struct UdfFs {
     file: File,
@@ -144,6 +151,62 @@ pub fn is_udf_disc(path: &Path, track_offset: u64, user_data_offset: u64) -> boo
     checksum == tag[4]
 }
 
+// One entry of a directory.
+struct Fid {
+    name: String,
+    is_dir: bool,
+    // The file was erased but its entry remains, which packet-written media
+    // allows for. Its ICB is often zeroed, leaving only the name.
+    deleted: bool,
+    icb_lbn: u32,
+    part_ref: u16,
+}
+
+// The entries of a directory, and whether any part of it was unreadable.
+//
+// FID layout per UDF spec (ECMA-167 Table 14.4 + UDF File Version Number):
+// [0-15] tag, [16-17] File Version Number (always 1),
+// [18] File Characteristics, [19] L_FI,
+// [20-35] ICB long_ad (ExtLen[4], LBN[4], PartRef[2], ImpUse[6]),
+// [36-37] L_IU, [38+L_IU .. 38+L_IU+L_FI] file identifier
+// Size = ((38 + L_IU + L_FI) + 3) & !3
+fn parse_fids(data: &[u8]) -> (Vec<Fid>, bool) {
+    let mut fids = Vec::new();
+    let mut damaged = false;
+    let mut pos = 0usize;
+    while pos + 38 <= data.len() {
+        let l_fi = data[pos + 19] as usize;
+        let name_start = pos + 38 + le16(data, pos + 36) as usize;
+        let name_end = name_start + l_fi;
+        if le16(data, pos) != TAG_FID || name_end > data.len() {
+            // Unused space is zero filled. Anything else is damage: carry on
+            // from the next entry whose tag checks out.
+            if data[pos..].iter().all(|&b| b == 0) { break; }
+            damaged = true;
+            let next = (pos + 4..data.len().saturating_sub(37)).step_by(4).find(|&p| {
+                let tag = &data[p..p + 16];
+                le16(tag, 0) == TAG_FID
+                    && tag.iter().enumerate().filter(|&(i, _)| i != 4).fold(0u8, |sum, (_, &b)| sum.wrapping_add(b)) == tag[4]
+            });
+            match next { Some(p) => pos = p, None => break }
+            continue;
+        }
+        let characteristics = data[pos + 18];
+        let is_parent = characteristics & 0x08 != 0;
+        if !is_parent && l_fi > 0 {
+            fids.push(Fid {
+                name: cs0_to_string(&data[name_start..name_end]),
+                is_dir: characteristics & 0x02 != 0,
+                deleted: characteristics & 0x04 != 0,
+                icb_lbn: le32(data, pos + 24),
+                part_ref: le16(data, pos + 28),
+            });
+        }
+        pos = name_end.next_multiple_of(4);
+    }
+    (fids, damaged)
+}
+
 impl UdfFs {
     pub fn new(file: File, track_offset: u64, user_data_offset: u64) -> Result<Self, String> {
         let mut udf = UdfFs {
@@ -204,26 +267,11 @@ impl UdfFs {
 
     // Read `length` bytes from contiguous sectors in the physical partition.
     fn logical_bytes(&mut self, start_lbn: u64, length: u64) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(length as usize);
+        let mut out = Vec::new();
         let mut rem = length;
         let mut lbn = start_lbn;
         while rem > 0 {
             let sec = self.logical(lbn)?;
-            let n = rem.min(2048) as usize;
-            out.extend_from_slice(&sec[..n]);
-            rem -= n as u64;
-            lbn += 1;
-        }
-        Ok(out)
-    }
-
-    // Read `length` bytes from contiguous sectors, dispatching per part_ref.
-    fn logical_bytes_for_part(&mut self, start_lbn: u64, length: u64, part_ref: u16) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(length as usize);
-        let mut rem = length;
-        let mut lbn = start_lbn;
-        while rem > 0 {
-            let sec = self.read_sector_for_part(lbn, part_ref)?;
             let n = rem.min(2048) as usize;
             out.extend_from_slice(&sec[..n]);
             rem -= n as u64;
@@ -244,55 +292,67 @@ impl UdfFs {
         }
     }
 
-    // Read all file data via a FE's allocation descriptors, dispatching by part_ref.
-    // For short_ad (alloc_type 0): extents are in the same partition as the FE (fe_part_ref).
-    // For long_ad (alloc_type 1): extents carry their own explicit partition reference.
-    fn read_alloc_bytes(&mut self, fe: &[u8; 2048], fe_part_ref: u16) -> Result<Vec<u8>, String> {
-        let (icb_flags, info_len, l_ea_off, l_ad_off, alloc_base) = Self::fe_layout(fe);
-        let alloc_type = icb_flags & 0x0007;
-        let l_ea = le32(fe, l_ea_off) as usize;
-        let l_ad = le32(fe, l_ad_off) as usize;
-        let ad_start = alloc_base + l_ea;
-
-        if alloc_type == 3 {
-            let end = (ad_start + l_ad).min(2048);
-            return Ok(fe[ad_start..end].to_vec());
+    // A directory's contents. Damage costs the sectors it covers, not the whole
+    // folder: an unreadable sector is left zeroed and noted, and the entries
+    // after it are found again by `parse_fids`.
+    fn read_directory(&mut self, fe: &[u8; 2048], fe_part_ref: u16) -> Result<Vec<u8>, String> {
+        if Self::fe_layout(fe).0 & 7 == 3 {
+            return Ok(Self::embedded(fe)?.to_vec());
         }
-
-        let ad_size: usize = if alloc_type == 0 { 8 } else { 16 };
+        let mut extents = Vec::new();
+        if let Err(e) = self.alloc_extents(fe, fe_part_ref, &mut extents) {
+            if extents.is_empty() { return Err(e); }
+            listing::damaged(e);
+        }
         let mut out = Vec::new();
-        let mut off = ad_start;
-        let ad_end = (ad_start + l_ad).min(2048);
-
-        while off + ad_size <= ad_end && (out.len() as u64) < info_len {
-            let len_raw = le32(fe, off);
-            let ext_len = (len_raw & 0x3FFF_FFFF) as u64;
-            let ext_lbn = le32(fe, off + 4) as u64;
-            let ext_type = (len_raw >> 30) & 0x3;
-            if ext_type == 0 && ext_len > 0 {
-                let to_read = ext_len.min(info_len - out.len() as u64);
-                let part_ref = if alloc_type == 0 { fe_part_ref } else { le16(fe, off + 8) };
-                let data = self.logical_bytes_for_part(ext_lbn, to_read, part_ref)?;
-                out.extend_from_slice(&data);
+        let (mut readable, mut failed) = (false, 0);
+        'extents: for (location, length) in extents {
+            for block in 0..length.div_ceil(SECTOR_LOGICAL) {
+                let sector = match location {
+                    Some((lbn, part_ref)) => self.read_sector_for_part(lbn + block, part_ref),
+                    None => Ok([0; SECTOR_LOGICAL as usize]),
+                };
+                let count = (length - block * SECTOR_LOGICAL).min(SECTOR_LOGICAL) as usize;
+                match sector {
+                    Ok(sector) => {
+                        (readable, failed) = (true, 0);
+                        out.extend_from_slice(&sector[..count]);
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        if failed > MAX_BAD_SECTORS {
+                            if !readable { return Err(e); }
+                            break 'extents;
+                        }
+                        listing::damaged(e);
+                        out.resize(out.len() + count, 0);
+                    }
+                }
+                if out.len() > MAX_DIRECTORY {
+                    listing::damaged("UDF: directory is implausibly large");
+                    break 'extents;
+                }
             }
-            off += ad_size;
         }
         Ok(out)
     }
 
-    // Like read_alloc_bytes but always uses the physical partition (logical()).
-    // Used during VAT loading before VAT translation is available.
+    // Data stored inside the file entry itself.
+    fn embedded(fe: &[u8; 2048]) -> Result<&[u8], String> {
+        let (_, _, l_ea_off, l_ad_off, alloc_base) = Self::fe_layout(fe);
+        let start = alloc_base + le32(fe, l_ea_off) as usize;
+        fe.get(start..(start + le32(fe, l_ad_off) as usize).min(2048))
+            .ok_or_else(|| "UDF: embedded data starts past the file entry".to_string())
+    }
+
+    // Read a file through the physical partition only. Used to load the VAT,
+    // before VAT translation is available.
     fn read_alloc_bytes_logical(&mut self, fe: &[u8; 2048]) -> Result<Vec<u8>, String> {
         let (icb_flags, info_len, l_ea_off, l_ad_off, alloc_base) = Self::fe_layout(fe);
         let alloc_type = icb_flags & 0x0007;
-        let l_ea = le32(fe, l_ea_off) as usize;
+        if alloc_type == 3 { return Ok(Self::embedded(fe)?.to_vec()); }
         let l_ad = le32(fe, l_ad_off) as usize;
-        let ad_start = alloc_base + l_ea;
-
-        if alloc_type == 3 {
-            let end = (ad_start + l_ad).min(2048);
-            return Ok(fe[ad_start..end].to_vec());
-        }
+        let ad_start = alloc_base + le32(fe, l_ea_off) as usize;
 
         let ad_size: usize = if alloc_type == 0 { 8 } else { 16 };
         let mut out = Vec::new();
@@ -316,6 +376,40 @@ impl UdfFs {
 
     // Stream a FE's file data to dest, dispatching sector reads by part_ref.
     fn copy_alloc_to_file(&mut self, fe: &[u8; 2048], fe_part_ref: u16, dest: &mut dyn Write) -> Result<(), String> {
+        let (icb_flags, info_len, ..) = Self::fe_layout(fe);
+        if icb_flags & 0x0007 == 3 {
+            let data = Self::embedded(fe)?;
+            if info_len > data.len() as u64 {
+                return Err("UDF: embedded file data is shorter than the file size".into());
+            }
+            return dest.write_all(&data[..info_len as usize]).map_err(|e| format!("Write: {e}"));
+        }
+
+        // Validate the allocation chain before opening the output.
+        let mut extents = Vec::new();
+        self.alloc_extents(fe, fe_part_ref, &mut extents)?;
+
+        for (location, mut remaining) in extents {
+            let mut block = 0;
+            while remaining > 0 {
+                let sector = match location {
+                    Some((lbn, part_ref)) => self.read_sector_for_part(lbn + block, part_ref)?,
+                    None => [0; SECTOR_LOGICAL as usize],
+                };
+                let count = remaining.min(SECTOR_LOGICAL) as usize;
+                dest.write_all(&sector[..count]).map_err(|e| format!("Write: {e}"))?;
+                remaining -= count as u64;
+                block += 1;
+            }
+        }
+        Ok(())
+    }
+
+    // Where a file's data is, following chained descriptors. A file entry can
+    // point to a descriptor block before listing any of its data. Both
+    // unrecorded extent types represent zero-filled data and have no location.
+    // On an error, `extents` still holds the ones before it.
+    fn alloc_extents(&mut self, fe: &[u8; 2048], fe_part_ref: u16, extents: &mut Vec<Extent>) -> Result<(), String> {
         let (icb_flags, info_len, l_ea_off, l_ad_off, alloc_base) = Self::fe_layout(fe);
         let alloc_type = icb_flags & 0x0007;
         let l_ea = le32(fe, l_ea_off) as usize;
@@ -323,13 +417,6 @@ impl UdfFs {
         let ad_start = alloc_base.checked_add(l_ea).ok_or("UDF: invalid file entry allocation length")?;
         let ad_end = ad_start.checked_add(l_ad).ok_or("UDF: invalid file entry allocation length")?;
         let mut descriptors = fe.get(ad_start..ad_end).ok_or("UDF: allocation data extends past the file entry")?;
-
-        if alloc_type == 3 {
-            if info_len > descriptors.len() as u64 {
-                return Err("UDF: embedded file data is shorter than the file size".into());
-            }
-            return dest.write_all(&descriptors[..info_len as usize]).map_err(|e| format!("Write: {e}"));
-        }
 
         let ad_size = match alloc_type {
             0 => 8,
@@ -339,10 +426,7 @@ impl UdfFs {
         let mut continuation;
         let mut visited = HashSet::new();
         let mut remaining = info_len;
-        let mut extents = Vec::new();
 
-        // Validate the allocation chain before opening the output. A file entry
-        // can point to a descriptor block before listing any of its file data.
         while remaining > 0 {
             let Some((descriptor, rest)) = descriptors.split_at_checked(ad_size) else {
                 return Err(format!("UDF: allocation descriptors cover {} of {info_len} file bytes", info_len - remaining));
@@ -374,21 +458,6 @@ impl UdfFs {
                 let location = (ext_type == 0).then_some((lbn, extent_part_ref));
                 extents.push((location, length));
                 remaining -= length;
-            }
-        }
-
-        // Both unrecorded extent types represent zero-filled file data.
-        for (location, mut remaining) in extents {
-            let mut block = 0;
-            while remaining > 0 {
-                let sector = match location {
-                    Some((lbn, part_ref)) => self.read_sector_for_part(lbn + block, part_ref)?,
-                    None => [0; SECTOR_LOGICAL as usize],
-                };
-                let count = remaining.min(SECTOR_LOGICAL) as usize;
-                dest.write_all(&sector[..count]).map_err(|e| format!("Write: {e}"))?;
-                remaining -= count as u64;
-                block += 1;
             }
         }
         Ok(())
@@ -464,10 +533,6 @@ impl UdfFs {
         if tag_id(&avdp) != TAG_AVDP {
             return Err("No UDF AVDP at LBA 256".to_string());
         }
-        let vds_len = le32(&avdp, 16) as u64;
-        let vds_lba = le32(&avdp, 20) as u64;
-        let vds_sectors = (vds_len + 2047) / 2048;
-
         let mut part_start: Option<u64> = None;
         let mut fsd_lbn: Option<u32> = None;
         let mut fsd_part_ref: u16 = 0;
@@ -475,29 +540,35 @@ impl UdfFs {
         let mut lvd_sec: Option<[u8; 2048]> = None;
         let mut lvid_lba: u64 = 0;
 
-        for i in 0..vds_sectors {
-            let sec = self.phys(vds_lba + i)?;
-            match tag_id(&sec) {
-                TAG_TERM => break,
-                TAG_PD => {
-                    // PartitionStartingLocation at offset 188 (ECMA-167 3/10.5)
-                    part_start = Some(le32(&sec, 188) as u64);
-                    self.partition_blocks = le32(&sec, 192) as u64;
-                }
-                TAG_LVD => {
-                    // LogicalVolumeIdentifier: 128-byte dstring at offset 84
-                    let cs0_len = sec[84 + 127] as usize;
-                    if cs0_len > 0 && cs0_len <= 127 {
-                        vol_name = cs0_to_string(&sec[84..84 + cs0_len]);
+        // The reserve sequence is a second copy, for when the main one is damaged.
+        for extent in [16, 24] {
+            if part_start.is_some() && fsd_lbn.is_some() { break; }
+            let vds_sectors = u64::from(le32(&avdp, extent)).div_ceil(2048).min(MAX_DESCRIPTOR_SECTORS);
+            let vds_lba = le32(&avdp, extent + 4) as u64;
+            for i in 0..vds_sectors {
+                let Ok(sec) = self.phys(vds_lba + i) else { continue };
+                match tag_id(&sec) {
+                    TAG_TERM => break,
+                    TAG_PD => {
+                        // PartitionStartingLocation at offset 188 (ECMA-167 3/10.5)
+                        part_start = Some(le32(&sec, 188) as u64);
+                        self.partition_blocks = le32(&sec, 192) as u64;
                     }
-                    // LogicalVolumeContentsUse long_ad at offset 248: LBN at 252, PartRef at 256
-                    fsd_lbn = Some(le32(&sec, 252));
-                    fsd_part_ref = le16(&sec, 256);
-                    // IntegritySequenceExtent at offset 432: length at 432, location at 436
-                    lvid_lba = le32(&sec, 436) as u64;
-                    lvd_sec = Some(sec);
+                    TAG_LVD => {
+                        // LogicalVolumeIdentifier: 128-byte dstring at offset 84
+                        let cs0_len = sec[84 + 127] as usize;
+                        if cs0_len > 0 && cs0_len <= 127 {
+                            vol_name = cs0_to_string(&sec[84..84 + cs0_len]);
+                        }
+                        // LogicalVolumeContentsUse long_ad at offset 248: LBN at 252, PartRef at 256
+                        fsd_lbn = Some(le32(&sec, 252));
+                        fsd_part_ref = le16(&sec, 256);
+                        // IntegritySequenceExtent at offset 432: length at 432, location at 436
+                        lvid_lba = le32(&sec, 436) as u64;
+                        lvd_sec = Some(sec);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -581,9 +652,9 @@ impl UdfFs {
                     // LVID ImplementationUse starts at offset 80 + 8 * NumberOfPartitions.
                     let n_part = le32(&lvid, 72) as usize;
                     let l_iu = le32(&lvid, 76) as usize;
-                    let iu_start = 80 + 8 * n_part;
+                    let iu_start = n_part.saturating_mul(8).saturating_add(80);
                     // MinimumUDFReadRevision is at ImplementationUse + 40.
-                    if iu_start + 46 <= 2048 && l_iu >= 46 {
+                    if iu_start <= 2048 - 46 && l_iu >= 46 {
                         let min_rev = le16(&lvid, iu_start + 40);
                         if min_rev != 0 {
                             self.udf_version = format_udf_version(min_rev);
@@ -631,58 +702,41 @@ impl UdfFs {
         if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
             return Err(format!("UDF: LBN {icb_lbn} has tag {tag}, expected file entry"));
         }
-        let dir_data = self.read_alloc_bytes(&fe, part_ref)?;
         let mut entries = Vec::new();
-        let mut pos = 0usize;
-
-        while pos + 38 <= dir_data.len() {
-            if le16(&dir_data, pos) != TAG_FID { break; }
-            // FID layout per UDF spec (ECMA-167 Table 14.4 + UDF File Version Number):
-            // [0-15] tag, [16-17] File Version Number (always 1),
-            // [18] File Characteristics, [19] L_FI,
-            // [20-35] ICB long_ad (ExtLen[4], LBN[4], PartRef[2], ImpUse[6]),
-            // [36-37] L_IU, [38+L_IU .. 38+L_IU+L_FI] file identifier
-            // Size = ((38 + L_IU + L_FI) + 3) & !3
-            let file_chars = dir_data[pos + 18];
-            let l_fi = dir_data[pos + 19] as usize;
-            let icb_lbn_entry = le32(&dir_data, pos + 24);
-            let icb_part_ref_entry = le16(&dir_data, pos + 28);
-            let l_iu = le16(&dir_data, pos + 36) as usize;
-            let name_start = pos + 38 + l_iu;
-            let name_end = name_start + l_fi;
-            let fid_len = ((38 + l_iu + l_fi) + 3) & !3;
-
-            let is_parent = (file_chars & 0x08) != 0;
-            let is_dir = (file_chars & 0x02) != 0;
-            // Deleted bit: the file was erased but its FID remains — recoverable
-            // remains on packet-written media. The ICB is often zeroed, in which
-            // case size/date lookup fails and we show what's left of the entry.
-            let is_deleted = (file_chars & 0x04) != 0;
-
-            if !is_parent && l_fi > 0 && name_end <= dir_data.len() {
-                let name = cs0_to_string(&dir_data[name_start..name_end]);
-                let (size_bytes, modified) = self
-                    .read_entry_info(icb_lbn_entry, icb_part_ref_entry)
-                    .unwrap_or((0, String::new()));
-                entries.push(DiscEntry {
-                    is_xa: false,
-                    deleted: is_deleted,
-                    name,
-                    is_dir,
-                    lba: icb_lbn_entry,
-                    size: if is_dir { 0 } else { size_bytes },
-                    size_bytes,
-                    modified,
-                });
+        for fid in self.read_fids(&fe, part_ref)? {
+            let info = self.read_entry_info(fid.icb_lbn, fid.part_ref);
+            // An erased file's entry is usually gone; a current file's is not.
+            if !fid.deleted {
+                if let Err(e) = &info { listing::damaged(format!("{}: {e}", fid.name)); }
             }
-
-            pos += fid_len.max(38);
+            let (size_bytes, modified) = info.unwrap_or_default();
+            entries.push(DiscEntry {
+                is_xa: false,
+                deleted: fid.deleted,
+                name: fid.name,
+                is_dir: fid.is_dir,
+                lba: fid.icb_lbn,
+                size: if fid.is_dir { 0 } else { size_bytes },
+                size_bytes,
+                modified,
+            });
         }
         Ok(entries)
     }
 
+    fn read_fids(&mut self, fe: &[u8; 2048], part_ref: u16) -> Result<Vec<Fid>, String> {
+        let data = self.read_directory(fe, part_ref)?;
+        let (mut fids, damaged) = parse_fids(&data);
+        if damaged { listing::damaged("UDF: damaged directory"); }
+        listing::rename_deleted(&mut fids, |f| (&mut f.name, f.deleted));
+        Ok(fids)
+    }
+
     fn read_entry_info(&mut self, icb_lbn: u32, part_ref: u16) -> Result<(u64, String), String> {
         let fe = self.read_sector_for_part(icb_lbn as u64, part_ref)?;
+        if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) {
+            return Err("UDF: damaged file entry".into());
+        }
         let size = le64(&fe, 56);
         let modified = udf_timestamp(&fe[84..96]);
         Ok((size, modified))
@@ -705,28 +759,8 @@ impl UdfFs {
         if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
             return Err(format!("UDF: '{name}' not found (not a directory)"));
         }
-        let dir_data = self.read_alloc_bytes(&fe, dir_part_ref)?;
-        let mut pos = 0usize;
-
-        while pos + 38 <= dir_data.len() {
-            if le16(&dir_data, pos) != TAG_FID { break; }
-            let file_chars = dir_data[pos + 18];
-            let l_fi = dir_data[pos + 19] as usize;
-            let icb_lbn_entry = le32(&dir_data, pos + 24);
-            let icb_part_ref_entry = le16(&dir_data, pos + 28);
-            let l_iu = le16(&dir_data, pos + 36) as usize;
-            let name_start = pos + 38 + l_iu;
-            let name_end = name_start + l_fi;
-            let fid_len = ((38 + l_iu + l_fi) + 3) & !3;
-            let is_parent = (file_chars & 0x08) != 0;
-
-            if !is_parent && l_fi > 0 && name_end <= dir_data.len() {
-                let entry_name = cs0_to_string(&dir_data[name_start..name_end]);
-                if entry_name.eq_ignore_ascii_case(name) {
-                    return Ok((icb_lbn_entry, icb_part_ref_entry));
-                }
-            }
-            pos += fid_len.max(38);
+        if let Some(fid) = self.read_fids(&fe, dir_part_ref)?.into_iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+            return Ok((fid.icb_lbn, fid.part_ref));
         }
         Err(format!("UDF: '{name}' not found"))
     }
@@ -899,6 +933,68 @@ mod tests {
             output.to_string_lossy().into_owned(),
             Some("UDF".into()),
         )
+    }
+
+    const ROOT: usize = (PARTITION_START + 1) * BLOCK_SIZE;
+    const FID: usize = ROOT + 176;
+
+    // An image with one small file, changed by `damage`.
+    fn damaged(damage: impl FnOnce(&mut [u8])) -> (TempDir, std::path::PathBuf) {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let iso = temp.0.join("disc.iso");
+        write_image(&iso, false, 4, &[descriptor(0, 4, FIRST_DATA)], &[]);
+        let mut image = std::fs::read(&iso).unwrap();
+        damage(&mut image);
+        std::fs::write(&iso, image).unwrap();
+        (temp, iso)
+    }
+
+    fn names(iso: &Path) -> (Vec<String>, bool) {
+        let mut udf = UdfFs::new(File::open(iso).unwrap(), 0, 0).unwrap();
+        let (list, damage) = listing::watch(|| udf.list_directory("/").unwrap());
+        (list.into_iter().map(|e| e.name).collect(), damage.is_some())
+    }
+
+    #[test]
+    fn a_deleted_file_never_stands_in_for_the_current_one() {
+        let (temp, iso) = damaged(|image| {
+            // An erased entry with the same name, ahead of the real one.
+            image.copy_within(FID..FID + 48, FID + 48);
+            image[FID + 18] = 4;
+            image[FID + 24..FID + 28].copy_from_slice(&1u32.to_le_bytes());
+            image[ROOT + 56..ROOT + 64].copy_from_slice(&96u64.to_le_bytes());
+            image[ROOT + 172..ROOT + 176].copy_from_slice(&96u32.to_le_bytes());
+        });
+        assert_eq!(names(&iso), (vec!["BIG (deleted).BIN".into(), "BIG.BIN".into()], false));
+        let output = temp.0.join("output.bin");
+        extract(&iso, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), [0xa5; 4]);
+    }
+
+    #[test]
+    fn entries_after_a_damaged_one_are_still_found() {
+        let (_temp, iso) = damaged(|image| {
+            image.copy_within(FID..FID + 48, FID + 48);
+            let tag = &mut image[FID + 48..FID + 64];
+            tag[4] = 0;
+            tag[4] = tag.iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+            image[FID..FID + 48].fill(0x77);
+            image[ROOT + 56..ROOT + 64].copy_from_slice(&96u64.to_le_bytes());
+            image[ROOT + 172..ROOT + 176].copy_from_slice(&96u32.to_le_bytes());
+        });
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], true));
+    }
+
+    #[test]
+    fn the_reserve_volume_descriptors_are_used_when_the_main_ones_are_damaged() {
+        let (_temp, iso) = damaged(|image| {
+            image.copy_within(257 * BLOCK_SIZE..260 * BLOCK_SIZE, 261 * BLOCK_SIZE);
+            image[257 * BLOCK_SIZE..260 * BLOCK_SIZE].fill(0);
+            let anchor = &mut image[256 * BLOCK_SIZE..];
+            anchor[24..28].copy_from_slice(&(3 * BLOCK_SIZE as u32).to_le_bytes());
+            anchor[28..32].copy_from_slice(&261u32.to_le_bytes());
+        });
+        assert_eq!(names(&iso).0, ["BIG.BIN"]);
     }
 
     #[test]

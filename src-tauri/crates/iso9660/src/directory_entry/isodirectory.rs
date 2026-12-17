@@ -73,8 +73,7 @@ impl<T: ISO9660Reader> ISODirectory<T> {
     }
 
     pub fn block_count(&self) -> u32 {
-        let len = self.header.extent_length;
-        (len + 2048 - 1) / 2048 // ceil(len / 2048)
+        self.header.extent_length.div_ceil(2048)
     }
 
     pub fn read_entry_at(
@@ -98,8 +97,13 @@ impl<T: ISO9660Reader> ISODirectory<T> {
             *buf_block_num = Some(block_num);
         }
 
+        let record = block.get(block_pos..).unwrap_or_default();
         let (header, mut identifier, system_use) =
-            DirectoryEntryHeader::parse(&block[block_pos..], self.joliet, self.high_sierra)?;
+            DirectoryEntryHeader::parse(record, self.joliet, self.high_sierra)?;
+        // The record must at least hold its fixed fields and its own name.
+        if (header.length as usize) < 33 + record[32] as usize {
+            return Err(ISOError::InvalidFs("Damaged directory record"));
+        }
         block_pos += header.length as usize;
 
         // Rock Ridge supplies POSIX names via `NM` entries in the System Use area.
@@ -136,12 +140,26 @@ impl<T: ISO9660Reader> ISODirectory<T> {
         Ok((entry, next_offset))
     }
 
+    // Whether the block at `offset` starts with no record.
+    fn is_blank(&self, block: &mut [u8; 2048], buf_block_num: &mut Option<u64>, offset: u64) -> bool {
+        let block_num = offset / 2048;
+        if *buf_block_num != Some(block_num) {
+            *buf_block_num = None;
+            if !matches!(self.file.read_at(block, self.header.extent_loc as u64 + block_num), Ok(2048)) {
+                return false;
+            }
+            *buf_block_num = Some(block_num);
+        }
+        block[0] == 0
+    }
+
     pub fn contents(&self) -> ISODirectoryIterator<'_, T> {
         ISODirectoryIterator {
             directory: self,
             block: [0; 2048],
             block_num: None,
             next_offset: Some(0),
+            failures: 0,
         }
     }
 
@@ -149,9 +167,18 @@ impl<T: ISO9660Reader> ISODirectory<T> {
         self.header.time
     }
 
+    /// An entry in the readable part of a damaged directory is still found; the
+    /// damage is only reported when the entry is not.
     pub fn find(&self, identifier: &str) -> Result<Option<DirectoryEntry<T>>> {
+        let mut damage = None;
         for entry in self.contents() {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    damage.get_or_insert(e);
+                    continue;
+                }
+            };
             if entry
                 .header()
                 .file_flags
@@ -164,7 +191,7 @@ impl<T: ISO9660Reader> ISODirectory<T> {
             }
         }
 
-        Ok(None)
+        damage.map_or(Ok(None), Err)
     }
 }
 
@@ -173,22 +200,41 @@ pub struct ISODirectoryIterator<'a, T: ISO9660Reader> {
     next_offset: Option<u64>,
     block: [u8; 2048],
     block_num: Option<u64>,
+    // Bad blocks in a row, so a damaged length cannot walk the whole image.
+    failures: u32,
 }
+
+const MAX_BAD_BLOCKS: u32 = 16;
 
 impl<'a, T: ISO9660Reader> Iterator for ISODirectoryIterator<'a, T> {
     type Item = Result<DirectoryEntry<T>>;
 
     fn next(&mut self) -> Option<Result<DirectoryEntry<T>>> {
-        let offset = self.next_offset?;
+        let mut offset = self.next_offset?;
+        // Unused blocks at the end of a directory are zero filled.
+        while offset >= 2048 && offset % 2048 == 0 && self.directory.is_blank(&mut self.block, &mut self.block_num, offset) {
+            offset += 2048;
+            self.next_offset = (offset / 2048 < self.directory.block_count() as u64).then_some(offset);
+            self.next_offset?;
+        }
         match self
             .directory
             .read_entry_at(&mut self.block, &mut self.block_num, offset)
         {
             Ok((entry, next_offset)) => {
                 self.next_offset = next_offset;
+                self.failures = 0;
                 Some(Ok(entry))
             }
-            Err(err) => Some(Err(err)),
+            Err(err) => {
+                // Records never cross a block, so the next one starts clean.
+                let next = offset / 2048 + 1;
+                self.failures += 1;
+                self.next_offset = (next < self.directory.block_count() as u64
+                    && self.failures < MAX_BAD_BLOCKS)
+                    .then_some(next * 2048);
+                Some(Err(err))
+            }
         }
     }
 }

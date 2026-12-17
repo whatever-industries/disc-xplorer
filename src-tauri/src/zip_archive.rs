@@ -137,7 +137,7 @@ impl ZipArchive {
             cd_offset = le64(&rec, 0x30);
         }
 
-        if cd_offset + cd_size > len {
+        if cd_offset.saturating_add(cd_size) > len {
             return Err("ZIP: central directory runs past the end of the file".into());
         }
         let mut cd = vec![0u8; cd_size as usize];
@@ -303,15 +303,14 @@ impl ZipArchive {
         }
         let data_at = offset + 30 + le16(&header, 26) as u64 + le16(&header, 28) as u64;
 
-        let mut raw = vec![0u8; compressed_size as usize];
         self.file
             .seek(SeekFrom::Start(data_at))
             .map_err(|e| format!("ZIP seek: {e}"))?;
-        self.file
-            .read_exact(&mut raw)
+        let raw = crate::listing::read_vec(&mut self.file, compressed_size)
             .map_err(|e| format!("ZIP read: {e}"))?;
 
-        let want = size as usize;
+        // A damaged size must not reserve more than this data could expand to.
+        let want = size.min((raw.len() as u64).saturating_mul(1100).max(1 << 20)) as usize;
         match method {
             METHOD_STORE => Ok(raw),
             METHOD_DEFLATE => {

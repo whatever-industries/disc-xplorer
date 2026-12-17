@@ -162,7 +162,7 @@ fn eboot_lba(path: &Path) -> Option<u64> {
         _ => return None,
     };
     for entry in usrdir.contents() {
-        let entry = entry.ok()?;
+        let Ok(entry) = entry else { continue };
         let id = entry.identifier();
         if id.eq_ignore_ascii_case("EBOOT.BIN") || id.eq_ignore_ascii_case("EBOOT.BIN;1") {
             return Some(entry.header().extent_loc as u64);

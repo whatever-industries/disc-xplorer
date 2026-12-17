@@ -195,6 +195,17 @@ impl<F: Read + Seek> GcmFs<F> {
         Ok(GcmFs { file, disc_offset, entries, str_table, disc_kind, game_title })
     }
 
+    // The entry after `k` in the same folder. A damaged folder can claim to end
+    // at or before itself, which must not send the walk backwards.
+    fn after(&self, k: usize) -> usize {
+        let e = &self.entries[k];
+        if !e.is_dir { return k + 1; }
+        if e.size as usize <= k || e.size as usize > self.entries.len() {
+            crate::listing::damaged("Damaged file system table");
+        }
+        (e.size as usize).max(k + 1)
+    }
+
     // Resolve a slash-separated path to an entry index. Empty/root → index 0.
     fn resolve_path(&self, path: &str) -> Result<usize, String> {
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -210,11 +221,7 @@ impl<F: Read + Seek> GcmFs<F> {
                     found = true;
                     break;
                 }
-                if self.entries[k].is_dir {
-                    k = self.entries[k].size as usize;
-                } else {
-                    k += 1;
-                }
+                k = self.after(k);
             }
             if !found {
                 return Err(format!("Not found: {part}"));
@@ -241,7 +248,6 @@ impl<F: Read + Seek> GcmFs<F> {
                     name, is_dir: true, lba: 0, size: 0, size_bytes: 0,
                     modified: String::new(),
                 });
-                k = e.size as usize;
             } else {
                 let lba = e.data / 2048;
                 results.push(DiscEntry {
@@ -253,8 +259,8 @@ impl<F: Read + Seek> GcmFs<F> {
                     size_bytes: e.size.into(),
                     modified: String::new(),
                 });
-                k += 1;
             }
+            k = self.after(k);
         }
         Ok(results)
     }
@@ -276,7 +282,7 @@ impl<F: Read + Seek> GcmFs<F> {
             if !e.is_dir && entry_name(&self.entries, k, &self.str_table).eq_ignore_ascii_case(name) {
                 break e.clone();
             }
-            if e.is_dir { k = e.size as usize; } else { k += 1; }
+            k = self.after(k);
         };
 
         self.write_file_data(entry.data as u64, entry.size as u64, out)

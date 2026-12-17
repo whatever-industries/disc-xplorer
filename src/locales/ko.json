@@ -668,5 +668,7 @@
   "Single FLAC + CUE": "단일 FLAC + CUE",
   "Single FLAC + CUE requires an audio-only CD and keeps the original BIN/CUE.": "단일 FLAC + CUE에는 오디오 전용 CD가 필요하며 원본 BIN/CUE가 유지됩니다.",
   "Choose destination for audio": "오디오 저장 위치 선택",
-  "Export Album as FLAC + CUE": "앨범을 FLAC + CUE로 내보내기"
+  "Export Album as FLAC + CUE": "앨범을 FLAC + CUE로 내보내기",
+  "This folder is damaged. Only the part that could be read is shown.": "이 폴더가 손상되었습니다. 읽을 수 있는 부분만 표시됩니다.",
+  "Folders that could not be fully read: {0}": "완전히 읽을 수 없는 폴더: {0}"
 }

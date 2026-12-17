@@ -284,12 +284,10 @@ impl NitroFs {
         if end < start {
             return Err("DS ROM: file has a negative length".into());
         }
-        let mut buf = vec![0u8; (end - start) as usize];
         self.file
             .seek(SeekFrom::Start(start as u64))
             .map_err(|e| format!("ROM seek: {e}"))?;
-        self.file.read_exact(&mut buf).map_err(|e| format!("ROM read: {e}"))?;
-        Ok(buf)
+        crate::listing::read_vec(&mut self.file, (end - start) as u64).map_err(|e| format!("ROM read: {e}"))
     }
 
     pub fn extract_file(&mut self, file_path: &str, dest_path: &str) -> Result<(), String> {

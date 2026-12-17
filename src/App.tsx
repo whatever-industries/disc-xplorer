@@ -616,15 +616,46 @@ function mountLabelForImage(path: string, platform: string, filesystems: readonl
 // than an arrow that is briefly optimistic.
 const SUBFOLDER_PROBE_LIMIT = 40;
 
+interface FolderListing { entries: DiscEntry[]; damage: string | null }
+
+function listFolder(imagePath: string, dirPath: string, filesystem: string | null, showResourceForks: boolean): Promise<FolderListing> {
+  return invoke<FolderListing>("list_folder", { imagePath, dirPath, filesystem, showResourceForks });
+}
+
+// Visit everything on the disc, depth first. Returns the folders that could not
+// be read in full, so a report built from the rest can say it is incomplete.
+async function walkDisc(
+  imagePath: string, filesystem: string | null, showForks: boolean, visit: (path: string, entry: DiscEntry) => void,
+): Promise<string[]> {
+  const unreadable: string[] = [];
+  const walk = async (dir: string, parents: number[]): Promise<void> => {
+    if (parents.length > 128) { unreadable.push(dir); return; }
+    let listing: FolderListing;
+    try {
+      listing = await listFolder(imagePath, dir, filesystem, showForks);
+    } catch { unreadable.push(dir); return; }
+    if (listing.damage) unreadable.push(dir);
+    for (const e of listing.entries) {
+      const p = dir === "/" ? `/${e.name}` : `${dir}/${e.name}`;
+      visit(p, e);
+      // The path table is one flat list, which includes the root itself.
+      if (!e.is_dir || filesystem === "Path Table") continue;
+      // A damaged folder can lead back to one it is inside.
+      if (e.lba !== 0 && parents.includes(e.lba)) unreadable.push(p);
+      else await walk(p, [...parents, e.lba]);
+    }
+  };
+  await walk("/", []);
+  return unreadable;
+}
+
 async function probeSubfolders(imgPath: string, nodes: TreeNode[], showForks: boolean, filesystem: string | null): Promise<TreeNode[]> {
   const pending = nodes.filter((n) => n.nodeType === "dir" && n.children === null);
   if (pending.length === 0 || pending.length > SUBFOLDER_PROBE_LIMIT) return nodes;
   return Promise.all(nodes.map(async (n) => {
     if (n.nodeType !== "dir" || n.children !== null) return n;
     try {
-      const r = await invoke<DiscEntry[]>("list_disc_contents", {
-        imagePath: imgPath, dirPath: n.path, filesystem, showResourceForks: showForks,
-      });
+      const { entries: r } = await listFolder(imgPath, n.path, filesystem, showForks);
       return {
         ...n,
         children: r.filter((e) => e.is_dir).map((e): TreeNode => ({
@@ -801,6 +832,9 @@ function App() {
   const [mounting, setMounting] = useState(false);
   const [physicalDiscActive, setPhysicalDiscActive] = useState(false);
   const physicalDriveSelection = useRef(0);
+  const audioRequest = useRef(0);
+  // Why part of the folder on screen is missing, when the disc is damaged.
+  const [folderDamage, setFolderDamage] = useState<string | null>(null);
   // Starting guesses only — measureColumns below replaces them with the real
   // width of the widest value each column can hold, in whatever font the platform
   // actually resolved. Hardcoded pixel widths cannot be right on macOS, Windows
@@ -1147,16 +1181,20 @@ function App() {
 
   useEffect(() => {
     if (!imagePath) { setSignatureStatus(""); return; }
+    let stale = false;
     invoke<string>("threedo_signature_status", { imagePath, filesystem: activeFilesystem || null })
-      .then(setSignatureStatus)
-      .catch(() => setSignatureStatus(""));
+      .then((text) => { if (!stale) setSignatureStatus(text); })
+      .catch(() => { if (!stale) setSignatureStatus(""); });
+    return () => { stale = true; };
   }, [imagePath, activeFilesystem]);
 
   useEffect(() => {
     if (!imagePath) { setVolumeLabel(""); return; }
+    let stale = false;
     invoke<string>("disc_volume_label", { imagePath, filesystem: activeFilesystem || null })
-      .then(setVolumeLabel)
-      .catch(() => setVolumeLabel(""));
+      .then((text) => { if (!stale) setVolumeLabel(text); })
+      .catch(() => { if (!stale) setVolumeLabel(""); });
+    return () => { stale = true; };
   }, [imagePath, activeFilesystem]);
 
   useEffect(() => {
@@ -1502,6 +1540,12 @@ function App() {
     return buckets;
   }
 
+  function reportUnreadable(folders: string[]) {
+    if (folders.length === 0) return;
+    const shown = folders.slice(0, 20).join("; ");
+    setError(tr("Folders that could not be fully read: {0}", folders.length > 20 ? `${shown}; …` : shown));
+  }
+
   // Walk the whole disc and collect every file that overlaps a damaged sector.
   async function buildDamagedReport() {
     if (!imagePath) return;
@@ -1509,19 +1553,9 @@ function App() {
     setDamagedFiles(null);
     const fsName = activeFilesystem || null;
     const found: { path: string; size: number; lba: number }[] = [];
-    const walk = async (dir: string, depth: number): Promise<void> => {
-      if (depth > 64) return;
-      let entries: DiscEntry[];
-      try {
-        entries = await invoke<DiscEntry[]>("list_disc_contents", { imagePath, dirPath: dir, filesystem: fsName, showResourceForks: forkModeRef.current === "list" });
-      } catch { return; }
-      for (const e of entries) {
-        const p = dir === "/" ? `/${e.name}` : `${dir}/${e.name}`;
-        if (e.is_dir) await walk(p, depth + 1);
-        else if (isDamaged(e)) found.push({ path: p, size: e.size_bytes, lba: e.lba });
-      }
-    };
-    await walk("/", 0);
+    reportUnreadable(await walkDisc(imagePath, fsName, forkModeRef.current === "list", (p, e) => {
+      if (!e.is_dir && isDamaged(e)) found.push({ path: p, size: e.size_bytes, lba: e.lba });
+    }));
     found.sort((a, b) => a.lba - b.lba);
     setDamagedFiles(found);
   }
@@ -1543,19 +1577,9 @@ function App() {
     const fsName = activeFilesystem || null;
     type Row = { path: string; type: "dir" | "file"; size: number; lba: number; modified: string };
     const rows: Row[] = [];
-    const walk = async (dir: string, depth: number): Promise<void> => {
-      if (depth > 64) return;
-      let entries: DiscEntry[];
-      try {
-        entries = await invoke<DiscEntry[]>("list_disc_contents", { imagePath, dirPath: dir, filesystem: fsName, showResourceForks: forkModeRef.current === "list" });
-      } catch { return; }
-      for (const e of entries) {
-        const p = dir === "/" ? `/${e.name}` : `${dir}/${e.name}`;
-        rows.push({ path: p, type: e.is_dir ? "dir" : "file", size: e.is_dir ? 0 : e.size_bytes, lba: e.lba, modified: e.modified });
-        if (e.is_dir) await walk(p, depth + 1);
-      }
-    };
-    await walk("/", 0);
+    const unreadable = await walkDisc(imagePath, fsName, forkModeRef.current === "list", (p, e) => {
+      rows.push({ path: p, type: e.is_dir ? "dir" : "file", size: e.is_dir ? 0 : e.size_bytes, lba: e.lba, modified: e.modified });
+    });
 
     const ext = dest.split(".").pop()?.toLowerCase();
     const xmlEsc = (s: string) => s.replace(/[<>&'"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" }[c]!));
@@ -1575,6 +1599,7 @@ function App() {
     }
     try {
       await invoke("write_text_file", { destPath: dest, content });
+      reportUnreadable(unreadable);
     } catch (e) { setError(String(e)); }
   }
 
@@ -1592,7 +1617,7 @@ function App() {
 
     const listSubdirNames = async (dp: string): Promise<string[]> => {
       try {
-        const r = await invoke<DiscEntry[]>("list_disc_contents", { imagePath: imgPath, dirPath: dp, filesystem: fsName || null, showResourceForks: forkModeRef.current === "list" });
+        const { entries: r } = await listFolder(imgPath, dp, fsName || null, forkModeRef.current === "list");
         return r.filter((e) => e.is_dir).map((e) => e.name);
       } catch { return []; }
     };
@@ -1694,16 +1719,14 @@ function App() {
   const loadDirectory = useCallback(async (imgPath: string, dirPath: string, fsLabel = "", filesystem?: string) => {
     const myId = ++navIdRef.current;
     setError(null);
+    setFolderDamage(null);
     const effectiveFs = filesystem !== undefined ? filesystem : activeFilesystem;
     if (filesystem !== undefined) setActiveFilesystem(filesystem);
     try {
-      const result = await invoke<DiscEntry[]>("list_disc_contents", {
-        imagePath: imgPath,
-        dirPath,
-        filesystem: effectiveFs || null,
-        showResourceForks: forkModeRef.current === "list",
-      });
+      const { entries: result, damage } = await listFolder(
+        imgPath, dirPath, effectiveFs || null, forkModeRef.current === "list");
       if (navIdRef.current !== myId) return;
+      setFolderDamage(damage);
       const sorted = result.sort((a, b) => {
         if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
         return a.name.localeCompare(b.name);
@@ -2447,6 +2470,7 @@ function App() {
 
   async function openImageAtPath(path: string) {
     const selection = ++physicalDriveSelection.current;
+    navIdRef.current++; // a folder still loading belongs to the previous disc
     setShowSettings(false);
     setWorkspaceMode("browse");
     // A track .bin that belongs to a cue sheet: open the cue instead, so the
@@ -2920,9 +2944,7 @@ function App() {
     if (physicalDriveSelection.current !== selection) return;
 
     try {
-      const result = await invoke<DiscEntry[]>("list_disc_contents", {
-        imagePath: drive.device_path, dirPath: "/", showResourceForks: forkModeRef.current === "list",
-      });
+      const { entries: result } = await listFolder(drive.device_path, "/", null, forkModeRef.current === "list");
       if (physicalDriveSelection.current !== selection) return;
       const subDirs = result
         .filter((e) => e.is_dir)
@@ -3096,7 +3118,7 @@ function App() {
           // Name the filesystem: on a hybrid disc the same path can exist in one
           // and not the other, and an unnamed listing takes whichever detects first.
           const nodeFs = node.fs ?? activeFilesystem;
-          const result = await invoke<DiscEntry[]>("list_disc_contents", { imagePath, dirPath: nodePath, filesystem: nodeFs || null, showResourceForks: forkModeRef.current === "list" });
+          const { entries: result } = await listFolder(imgPath, nodePath, nodeFs || null, forkModeRef.current === "list");
           children = result
             .filter((e) => e.is_dir)
             .map((e): TreeNode => ({
@@ -3399,16 +3421,20 @@ function App() {
   // Decode an audio track to WAV and load it into the player bar (autoplays).
   async function playTrack(entry: AudioEntry) {
     if (!imagePath || entry.is_data || physicalDiscActive) return;
+    const request = ++audioRequest.current;
+    const selection = physicalDriveSelection.current;
+    const stale = () => request !== audioRequest.current || selection !== physicalDriveSelection.current;
     setAudioLoading(entry.track_number);
     try {
       const buf = await invoke<ArrayBuffer>("audio_track_wav", { cuePath: imagePath, trackNumber: entry.track_number, gapMode });
+      if (stale()) return;
       const url = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
       setAudioUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return url; });
       setPlayingTrack(entry.track_number);
     } catch (e) {
-      setError(String(e));
+      if (!stale()) setError(String(e));
     } finally {
-      setAudioLoading(null);
+      if (request === audioRequest.current) setAudioLoading(null);
     }
   }
 
@@ -3562,8 +3588,9 @@ function App() {
                   onClick={() => {
                     setShowTools(false);
                     setDateReport("loading");
+                    const selection = physicalDriveSelection.current;
                     invoke<DateReport>("disc_date_report", { imagePath, filesystem: null })
-                      .then(setDateReport)
+                      .then((report) => setDateReport(selection === physicalDriveSelection.current ? report : null))
                       .catch((e) => { setDateReport(null); setError(String(e)); });
                   }}>
                   <span>{tr("Dates & Times")}</span>
@@ -4815,6 +4842,8 @@ underlying format specifications.`}</pre>
         )}
         <div className="content" ref={contentRef}>
           {warn && <div className="warn">{localizeMessage(warn)}</div>}
+          {folderDamage && viewMode === "filesystem" &&
+            <div className="warn" title={folderDamage}>{tr("This folder is damaged. Only the part that could be read is shown.")}</div>}
           {error && <div className="error">{localizeMessage(error)}</div>}
 
           {showLaunch && <LaunchScreen

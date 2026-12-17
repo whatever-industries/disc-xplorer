@@ -39,17 +39,24 @@ impl<T: ISO9660Reader> ISOFile<T> {
         // provided at the end of the identifier, seperated by ';'.
         // If not, assume 1.
         let version = match identifier.rfind(';') {
-            Some(idx) => {
-                let version = u16::from_str(&identifier[idx + 1..])?;
-                identifier.truncate(idx);
-                version
-            }
+            // A damaged version must not cost the folder it is listed in.
+            Some(idx) => match u16::from_str(&identifier[idx + 1..]) {
+                Ok(version) => {
+                    identifier.truncate(idx);
+                    version
+                }
+                Err(_) => 1,
+            },
             None => 1,
         };
 
         // Files without an extension have a '.' at the end
         if identifier.ends_with('.') {
             identifier.pop();
+        }
+        // Dreamcast cheat discs hold a real file named just "."
+        if identifier.is_empty() {
+            identifier = "(no name)".to_string();
         }
 
         Ok(ISOFile {

@@ -37,6 +37,9 @@ pub enum NameSpace {
     RockRidge,
 }
 
+// Discs carry a handful; a damaged set can lack its terminator.
+const MAX_DESCRIPTORS: u64 = 128;
+
 pub struct ISO9660<T: ISO9660Reader> {
     _file: FileRef<T>,
     pub root: ISODirectory<T>,
@@ -73,14 +76,19 @@ impl<T: ISO9660Reader> ISO9660<T> {
         let mut lba = 16;
 
         // Read volume descriptors
-        loop {
-            let count = reader.read_at(&mut buf, lba)?;
-
-            if count != 2048 {
-                return Err(ISOError::ReadSize(2048, count));
-            }
-
-            let descriptor = VolumeDescriptor::parse(&buf)?;
+        while lba < 16 + MAX_DESCRIPTORS {
+            let descriptor = match reader.read_at(&mut buf, lba) {
+                Ok(2048) => VolumeDescriptor::parse(&buf),
+                Ok(count) => Err(ISOError::ReadSize(2048, count)),
+                Err(e) => Err(e.into()),
+            };
+            let descriptor = match descriptor {
+                Ok(descriptor) => descriptor,
+                // Damage after the primary descriptor costs an optional view,
+                // not the whole disc.
+                Err(_) if primary.is_some() => break,
+                Err(e) => return Err(e),
+            };
             match &descriptor {
                 Some(VolumeDescriptor::Primary {
                     logical_block_size,

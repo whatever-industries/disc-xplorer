@@ -99,78 +99,82 @@ struct XEntry {
     size: u32,
 }
 
-// In-order (alphabetical) traversal of the BST stored in `table`.
-// `seen` tracks visited offsets to prevent exponential blowup from corrupt
-// entries that point back to ancestor nodes (two recursive calls per node
-// means 2^depth total calls without cycle detection).
-fn traverse_inner(table: &[u8], offset: usize, results: &mut Vec<XEntry>, depth: u32, seen: &mut std::collections::HashSet<usize>) {
-    if depth > 64 || offset + DE_NAME_OFF + 1 > table.len() { return; }
-    if !seen.insert(offset) { return; }
-    // Some mastered Xbox discs represent an empty directory with a sector of
-    // 0xFF filler. Do not expose that padding as a 255-character child whose
-    // sector and size are both 0xFFFF_FFFF.
-    if table[offset..offset + DE_NAME_OFF].iter().all(|&byte| byte == 0xFF) {
-        return;
-    }
-
-    let left = le_u16(table, offset + DE_LEFT_OFF);
-    let right = le_u16(table, offset + DE_RIGHT_OFF);
-
-    if left != NO_SUBTREE {
-        let lo = left as usize * 4;
-        if lo < table.len() { traverse_inner(table, lo, results, depth + 1, seen); }
-    }
-
-    let name_len = table[offset + DE_NAMELEN_OFF] as usize;
-    if name_len > 0 && offset + DE_NAME_OFF + name_len <= table.len() {
-        let name = String::from_utf8_lossy(
-            &table[offset + DE_NAME_OFF..offset + DE_NAME_OFF + name_len],
-        ).into_owned();
-        let sector = le_u32(table, offset + DE_SECTOR_OFF);
-        let size = le_u32(table, offset + DE_SIZE_OFF);
-        let is_dir = table[offset + DE_ATTR_OFF] & ATTR_DIRECTORY != 0;
-        results.push(XEntry { name, is_dir, sector, size });
-    }
-
-    if right != NO_SUBTREE {
-        let ro = right as usize * 4;
-        if ro < table.len() { traverse_inner(table, ro, results, depth + 1, seen); }
-    }
+// The entry at `offset`, unless the table is damaged there.
+fn entry_at(table: &[u8], offset: usize) -> Option<XEntry> {
+    let name_len = *table.get(offset + DE_NAMELEN_OFF)? as usize;
+    let name = table.get(offset + DE_NAME_OFF..offset + DE_NAME_OFF + name_len)?;
+    if name.is_empty() { return None; }
+    Some(XEntry {
+        name: String::from_utf8_lossy(name).into_owned(),
+        is_dir: table[offset + DE_ATTR_OFF] & ATTR_DIRECTORY != 0,
+        sector: le_u32(table, offset + DE_SECTOR_OFF),
+        size: le_u32(table, offset + DE_SIZE_OFF),
+    })
 }
 
-fn list_dir_table(table: &[u8]) -> Vec<XEntry> {
-    let mut v = Vec::new();
-    traverse_inner(table, 0, &mut v, 0, &mut std::collections::HashSet::new());
-    v
+// A subtree link as a table offset. Nothing can link back to the root at 0.
+fn subtree(table: &[u8], at: usize) -> Option<usize> {
+    let link = le_u16(table, at);
+    (link != NO_SUBTREE && link != 0).then_some(link as usize * 4)
 }
 
-// BST search (case-insensitive); falls back to searching both sides on mismatch.
-fn find_node(table: &[u8], offset: usize, target: &str, depth: u32) -> Option<XEntry> {
-    if depth > 64 || offset + DE_NAME_OFF + 1 > table.len() { return None; }
-
-    let name_len = table[offset + DE_NAMELEN_OFF] as usize;
-    if name_len == 0 || offset + DE_NAME_OFF + name_len > table.len() { return None; }
-
-    let name_bytes = &table[offset + DE_NAME_OFF..offset + DE_NAME_OFF + name_len];
-    let name = String::from_utf8_lossy(name_bytes);
-    let left = le_u16(table, offset + DE_LEFT_OFF);
-    let right = le_u16(table, offset + DE_RIGHT_OFF);
-
-    use std::cmp::Ordering;
-    match target.to_ascii_uppercase().cmp(&name.to_ascii_uppercase()) {
-        Ordering::Equal => {
-            let sector = le_u32(table, offset + DE_SECTOR_OFF);
-            let size = le_u32(table, offset + DE_SIZE_OFF);
-            let is_dir = table[offset + DE_ATTR_OFF] & ATTR_DIRECTORY != 0;
-            Some(XEntry { name: name.into_owned(), is_dir, sector, size })
+// Every entry, in order, and whether the tree is damaged. The tree can be as
+// deep as the folder has files, so it is walked without recursion or a limit.
+fn list_dir_table(table: &[u8]) -> (Vec<XEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut damaged = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(0usize, false)];
+    while let Some((offset, left_done)) = stack.pop() {
+        if left_done {
+            entries.extend(entry_at(table, offset));
+            continue;
         }
-        Ordering::Less => {
-            if left != NO_SUBTREE { find_node(table, left as usize * 4, target, depth + 1) } else { None }
+        // Some mastered Xbox discs represent an empty directory with a sector of
+        // 0xFF filler. Do not expose that padding as a 255-character child whose
+        // sector and size are both 0xFFFF_FFFF.
+        let fixed = table.get(offset..offset + DE_NAME_OFF);
+        if offset == 0 && fixed.is_none_or(|f| f.iter().all(|&b| b == 0xFF)) { break; }
+        if entry_at(table, offset).is_none() || !seen.insert(offset) {
+            damaged = true;
+            continue;
         }
-        Ordering::Greater => {
-            if right != NO_SUBTREE { find_node(table, right as usize * 4, target, depth + 1) } else { None }
+        stack.extend(subtree(table, offset + DE_RIGHT_OFF).map(|o| (o, false)));
+        stack.push((offset, true));
+        stack.extend(subtree(table, offset + DE_LEFT_OFF).map(|o| (o, false)));
+    }
+    if damaged {
+        // Entries are packed from the start of each sector, so the ones a broken
+        // link cut off can still be read in storage order.
+        for start in (0..table.len()).step_by(SECTOR_SIZE as usize) {
+            let end = (start + SECTOR_SIZE as usize).min(table.len());
+            let mut offset = start;
+            while let Some(e) = entry_at(&table[..end], offset) {
+                if e.name.chars().any(|c| c.is_control() || matches!(c, '/' | '\u{FFFD}')) { break; }
+                offset += (DE_NAME_OFF + e.name.len()).next_multiple_of(4);
+                if seen.insert(offset - (DE_NAME_OFF + e.name.len()).next_multiple_of(4)) { entries.push(e); }
+            }
         }
     }
+    (entries, damaged)
+}
+
+fn find_node(table: &[u8], target: &str) -> Option<XEntry> {
+    let wanted = target.to_ascii_uppercase();
+    let mut offset = 0;
+    // A path through an intact tree is never longer than the table has entries.
+    for _ in 0..table.len() / DE_NAME_OFF + 1 {
+        let Some(e) = entry_at(table, offset) else { break };
+        let link = match wanted.cmp(&e.name.to_ascii_uppercase()) {
+            std::cmp::Ordering::Equal => return Some(e),
+            std::cmp::Ordering::Less => DE_LEFT_OFF,
+            std::cmp::Ordering::Greater => DE_RIGHT_OFF,
+        };
+        let Some(next) = subtree(table, offset + link) else { break };
+        offset = next;
+    }
+    // Damaged, or sorted some other way: look at every entry.
+    list_dir_table(table).0.into_iter().find(|e| e.name.eq_ignore_ascii_case(target))
 }
 
 // ── Filesystem ────────────────────────────────────────────────────────────────
@@ -204,11 +208,22 @@ impl<F: Read + Seek> XDVDFSFs<F> {
         }
         let read_size = ((size as u64 + SECTOR_SIZE - 1) / SECTOR_SIZE * SECTOR_SIZE) as usize;
         let offset = self.fs_start + sector as u64 * SECTOR_SIZE;
-        self.file.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("Seek error: {e}"))?;
-        let mut buf = vec![0u8; read_size];
-        self.file.read_exact(&mut buf)
-            .map_err(|e| format!("Read error: {e}"))?;
+        // 0xFF is the filler an unreadable sector would otherwise hold.
+        let mut buf = vec![0xFFu8; read_size];
+        let mut error = None;
+        let mut readable = buf.is_empty();
+        for (i, sector) in buf.chunks_exact_mut(SECTOR_SIZE as usize).enumerate() {
+            let read = self.file.seek(SeekFrom::Start(offset + i as u64 * SECTOR_SIZE))
+                .and_then(|_| self.file.read_exact(sector));
+            match read {
+                Ok(()) => readable = true,
+                Err(e) => { sector.fill(0xFF); error.get_or_insert(format!("Read error: {e}")); }
+            }
+        }
+        if let Some(e) = error {
+            if !readable { return Err(e); }
+            crate::listing::damaged(e);
+        }
         buf.truncate(size as usize);
         Ok(buf)
     }
@@ -219,7 +234,7 @@ impl<F: Read + Seek> XDVDFSFs<F> {
         let mut size = self.root_size;
         for part in parts {
             let table = self.read_dir_table(sector, size)?;
-            let e = find_node(&table, 0, part, 0)
+            let e = find_node(&table, part)
                 .ok_or_else(|| format!("Directory not found: {part}"))?;
             if !e.is_dir {
                 return Err(format!("Not a directory: {part}"));
@@ -233,7 +248,9 @@ impl<F: Read + Seek> XDVDFSFs<F> {
     pub fn list_directory(&mut self, dir_path: &str) -> Result<Vec<DiscEntry>, String> {
         let (sector, size) = self.resolve_dir(dir_path)?;
         let table = self.read_dir_table(sector, size)?;
-        Ok(list_dir_table(&table).into_iter().map(|e| DiscEntry {
+        let (entries, damaged) = list_dir_table(&table);
+        if damaged { crate::listing::damaged("Damaged XDVDFS directory"); }
+        Ok(entries.into_iter().map(|e| DiscEntry {
             is_xa: false,
             deleted: false,
             name: e.name,
@@ -253,7 +270,7 @@ impl<F: Read + Seek> XDVDFSFs<F> {
         let (dir, name) = split_path(file_path);
         let (dir_sector, dir_size) = self.resolve_dir(dir)?;
         let table = self.read_dir_table(dir_sector, dir_size)?;
-        let e = find_node(&table, 0, name, 0)
+        let e = find_node(&table, name)
             .ok_or_else(|| format!("File not found: {file_path}"))?;
         if e.is_dir { return Err(format!("Not a file: {file_path}")); }
 
@@ -292,9 +309,55 @@ fn split_path(path: &str) -> (&str, &str) {
 mod tests {
     use super::*;
 
+    /// A table whose entries link to the next one only, as deep as it is long.
+    fn chain(names: &[String], link: usize) -> Vec<u8> {
+        let mut table = vec![0xFF; (names.len() * 24).next_multiple_of(SECTOR_SIZE as usize)];
+        for (i, name) in names.iter().enumerate() {
+            let e = &mut table[i * 24..i * 24 + 24];
+            if i + 1 < names.len() { e[link..link + 2].copy_from_slice(&((i as u16 + 1) * 6).to_le_bytes()); }
+            e[DE_SECTOR_OFF..DE_SECTOR_OFF + 4].copy_from_slice(&(i as u32).to_le_bytes());
+            e[DE_ATTR_OFF] = 0x20;
+            e[DE_NAMELEN_OFF] = name.len() as u8;
+            e[DE_NAME_OFF..DE_NAME_OFF + name.len()].copy_from_slice(name.as_bytes());
+        }
+        table
+    }
+
+    fn names(n: usize) -> Vec<String> { (0..n).map(|i| format!("FILE{i:04}")).collect() }
+
+    #[test]
+    fn a_tree_of_any_depth_is_read_in_full() {
+        for link in [DE_LEFT_OFF, DE_RIGHT_OFF] {
+            let mut wanted = names(3000);
+            if link == DE_LEFT_OFF { wanted.reverse(); }
+            let table = chain(&wanted, link);
+            let (entries, damaged) = list_dir_table(&table);
+            assert!(!damaged);
+            assert_eq!(entries.iter().map(|e| &e.name).collect::<Vec<_>>(), names(3000).iter().collect::<Vec<_>>());
+            for (i, name) in wanted.iter().enumerate().step_by(97) {
+                assert_eq!(find_node(&table, &name.to_lowercase()).unwrap().sector, i as u32);
+            }
+            assert!(find_node(&table, "MISSING").is_none());
+        }
+    }
+
+    #[test]
+    fn entries_behind_a_broken_link_are_still_found() {
+        let wanted = names(60);
+        for broken in [0x7FFFu16, 6, 601] {
+            let mut table = chain(&wanted, DE_RIGHT_OFF);
+            table[30 * 24 + DE_RIGHT_OFF..][..2].copy_from_slice(&broken.to_le_bytes());
+            let (entries, damaged) = list_dir_table(&table);
+            assert!(damaged, "{broken}");
+            assert_eq!(entries.len(), 60, "{broken}");
+            assert_eq!(find_node(&table, "FILE0050").unwrap().sector, 50, "{broken}");
+        }
+    }
+
     #[test]
     fn all_ff_directory_sector_is_empty() {
         let table = vec![0xFF; SECTOR_SIZE as usize];
-        assert!(list_dir_table(&table).is_empty());
+        let (entries, damaged) = list_dir_table(&table);
+        assert!(entries.is_empty() && !damaged);
     }
 }

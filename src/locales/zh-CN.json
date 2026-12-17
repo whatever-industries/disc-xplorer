@@ -668,5 +668,7 @@
   "Single FLAC + CUE": "单个 FLAC + CUE",
   "Single FLAC + CUE requires an audio-only CD and keeps the original BIN/CUE.": "单个 FLAC + CUE 仅适用于纯音频 CD，并保留原始 BIN/CUE。",
   "Choose destination for audio": "选择音频保存位置",
-  "Export Album as FLAC + CUE": "将专辑导出为 FLAC + CUE"
+  "Export Album as FLAC + CUE": "将专辑导出为 FLAC + CUE",
+  "This folder is damaged. Only the part that could be read is shown.": "此文件夹已损坏。仅显示可以读取的部分。",
+  "Folders that could not be fully read: {0}": "无法完整读取的文件夹：{0}"
 }

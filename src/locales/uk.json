@@ -668,5 +668,7 @@
   "Single FLAC + CUE": "Один FLAC + CUE",
   "Single FLAC + CUE requires an audio-only CD and keeps the original BIN/CUE.": "Для одного FLAC + CUE потрібен CD лише з аудіо. Початковий BIN/CUE зберігається.",
   "Choose destination for audio": "Виберіть теку для аудіо",
-  "Export Album as FLAC + CUE": "Експортувати альбом у FLAC + CUE"
+  "Export Album as FLAC + CUE": "Експортувати альбом у FLAC + CUE",
+  "This folder is damaged. Only the part that could be read is shown.": "Цю папку пошкоджено. Показано лише ту частину, яку вдалося прочитати.",
+  "Folders that could not be fully read: {0}": "Папки, які не вдалося прочитати повністю: {0}"
 }

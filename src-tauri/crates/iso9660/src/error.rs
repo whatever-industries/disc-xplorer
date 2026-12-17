@@ -61,7 +61,7 @@ impl From<nom::Err<nom::error::Error<&[u8]>>> for ISOError {
     fn from(err: nom::Err<nom::error::Error<&[u8]>>) -> ISOError {
         ISOError::Nom(match err {
             nom::Err::Error(e) | nom::Err::Failure(e) => e.code,
-            nom::Err::Incomplete(_) => panic!(), // XXX
+            nom::Err::Incomplete(_) => nom::error::ErrorKind::Eof,
         })
     }
 }

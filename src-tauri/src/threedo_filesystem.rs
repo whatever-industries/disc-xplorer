@@ -323,10 +323,16 @@ impl<F: Read + Seek> ThreeDOFs<F> {
         let mut lba = start_lba;
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..256 { // safety cap to avoid infinite loops on corrupt images
-            if !seen.insert(lba) { break; }
+            if !seen.insert(lba) {
+                crate::listing::damaged("Damaged OperaFS directory");
+                break;
+            }
             let block = match self.read_sector(lba) {
                 Some(b) => b,
-                None => break,
+                None => {
+                    crate::listing::damaged(format!("Cannot read block {lba}"));
+                    break;
+                }
             };
             let next = be_u32(&block, 0);
             // first_free (offset 12) marks the end of valid entry data in this block.
@@ -369,7 +375,8 @@ impl<F: Read + Seek> ThreeDOFs<F> {
 
     /// Read `len` bytes starting at a block.
     fn read_bytes(&mut self, block: u64, len: usize) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(len);
+        // The length can come from a damaged disc, so it is not reserved up front.
+        let mut out = Vec::new();
         let mut b = block;
         while out.len() < len {
             let sector = self.read_sector(b)?;

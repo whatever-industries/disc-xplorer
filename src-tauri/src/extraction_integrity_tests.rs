@@ -7,7 +7,7 @@ use std::io::Cursor;
 
 /// GameCube image: `names` in the root, each file 16 bytes of its own index.
 /// `missing` gets an offset past the end of the image, so it cannot be read.
-fn gamecube(names: &[&[u8]], missing: Option<usize>) -> Vec<u8> {
+pub(super) fn gamecube(names: &[&[u8]], missing: Option<usize>) -> Vec<u8> {
     const FST: usize = 0x800;
     const DATA: usize = 0x1000;
     let mut disc = vec![0u8; DATA + 16 * names.len()];
@@ -215,7 +215,7 @@ fn fat_files_are_complete_or_refused() {
 /// HFS volume (no partition map) on raw sectors, 512-byte allocation blocks.
 /// FRAG.BIN has five one-block extents; the catalog has four. Both therefore
 /// depend on the extents overflow file. `overflow: false` leaves that file empty.
-fn hfs(overflow: bool) -> Vec<u8> {
+pub(super) fn hfs(overflow: bool) -> Vec<u8> {
     const FIRST_BLOCK: usize = 8;
     let mut vol = vec![0u8; 2048 * 24];
     let p16 = |b: &mut [u8], at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_be_bytes());
@@ -233,6 +233,8 @@ fn hfs(overflow: bool) -> Vec<u8> {
         let at = (FIRST_BLOCK + block) * 512;
         let b = &mut vol[at..at + 512];
         p32(b, 0, next);
+        // Headers have a single record of 106 bytes; the rest are leaves.
+        (b[8], b[9]) = if records[0].len() == 106 { (1, 0) } else { (0xFF, 1) };
         p16(b, 10, records.len() as u16);
         let mut pos = 14;
         for (i, rec) in records.iter().enumerate() {

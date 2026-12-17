@@ -176,17 +176,15 @@ impl TarArchive {
         match &mut self.source {
             Source::InMemory(v) => {
                 let s = offset as usize;
-                let e = (s + len).min(v.len());
+                let e = s.saturating_add(len).min(v.len());
                 if s >= v.len() {
                     return Err("TAR: read past the end of the archive".into());
                 }
                 Ok(v[s..e].to_vec())
             }
             Source::OnDisk(f) => {
-                let mut buf = vec![0u8; len];
                 f.seek(SeekFrom::Start(offset)).map_err(|e| format!("TAR seek: {e}"))?;
-                f.read_exact(&mut buf).map_err(|e| format!("TAR read: {e}"))?;
-                Ok(buf)
+                crate::listing::read_vec(f, len as u64).map_err(|e| format!("TAR read: {e}"))
             }
         }
     }

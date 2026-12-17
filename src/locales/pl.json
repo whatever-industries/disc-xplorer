@@ -668,5 +668,7 @@
   "Single FLAC + CUE": "Jeden FLAC + CUE",
   "Single FLAC + CUE requires an audio-only CD and keeps the original BIN/CUE.": "Opcja jednego pliku FLAC + CUE wymaga płyty CD zawierającej tylko dźwięk i zachowuje oryginalny BIN/CUE.",
   "Choose destination for audio": "Wybierz miejsce zapisu dźwięku",
-  "Export Album as FLAC + CUE": "Eksportuj album jako FLAC + CUE"
+  "Export Album as FLAC + CUE": "Eksportuj album jako FLAC + CUE",
+  "This folder is damaged. Only the part that could be read is shown.": "Ten folder jest uszkodzony. Pokazano tylko część, którą udało się odczytać.",
+  "Folders that could not be fully read: {0}": "Foldery, których nie udało się w pełni odczytać: {0}"
 }

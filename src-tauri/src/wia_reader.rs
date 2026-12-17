@@ -45,6 +45,7 @@
 //
 // Spec: Dolphin's docs/WiaAndRvz.md.
 
+use crate::listing::{read_vec, MAX_BLOCK};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -172,6 +173,9 @@ impl JunkGenerator {
 }
 
 fn decompress(method: u32, compressor_data: &[u8], input: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    if expected as u64 > MAX_BLOCK {
+        return Err("WIA: block size is damaged".into());
+    }
     match method {
         COMPRESSION_NONE => Ok(input.to_vec()),
         COMPRESSION_ZSTD => zstd::bulk::decompress(input, expected.max(1))
@@ -247,13 +251,12 @@ impl WiaReader {
             return Err(format!("WIA: header2 is {header2_size} bytes, expected at least {HEADER2_MIN}"));
         }
 
-        let mut h2 = vec![0u8; header2_size];
-        file.read_exact(&mut h2).map_err(|e| format!("WIA header2: {e}"))?;
+        let h2 = read_vec(&mut file, header2_size as u64).map_err(|e| format!("WIA header2: {e}"))?;
 
         let compression = be32(&h2, 0x04);
         let chunk_size = be32(&h2, 0x0C);
-        if chunk_size == 0 {
-            return Err("WIA: chunk size is zero".into());
+        if chunk_size == 0 || chunk_size as u64 > MAX_BLOCK {
+            return Err(format!("WIA: invalid chunk size {chunk_size}"));
         }
 
         let comp_data_len = (h2[0xD4] as usize).min(7);
@@ -266,10 +269,9 @@ impl WiaReader {
         let partition_offset = be64(&h2, 0x98);
         let mut partitions = Vec::new();
         if num_partitions > 0 && partition_entry_size >= 48 {
-            let mut raw = vec![0u8; num_partitions * partition_entry_size];
             file.seek(SeekFrom::Start(partition_offset))
                 .map_err(|e| format!("WIA partition table seek: {e}"))?;
-            file.read_exact(&mut raw)
+            let raw = read_vec(&mut file, (num_partitions as u64).saturating_mul(partition_entry_size as u64))
                 .map_err(|e| format!("WIA partition table: {e}"))?;
             for i in 0..num_partitions {
                 let e = &raw[i * partition_entry_size..];
@@ -294,9 +296,8 @@ impl WiaReader {
             if size == 0 || off == 0 {
                 return Ok(Vec::new());
             }
-            let mut raw = vec![0u8; size];
             f.seek(SeekFrom::Start(off)).map_err(|e| format!("WIA {what} seek: {e}"))?;
-            f.read_exact(&mut raw).map_err(|e| format!("WIA {what}: {e}"))?;
+            let raw = read_vec(f, size as u64).map_err(|e| format!("WIA {what}: {e}"))?;
             decompress(compression, &compressor_data, &raw, expected)
         };
 
@@ -386,7 +387,7 @@ impl WiaReader {
         while p + 4 <= packed.len() && out.len() < out_len {
             let word = be32(packed, p);
             p += 4;
-            let size = (word & 0x7FFF_FFFF) as usize;
+            let size = ((word & 0x7FFF_FFFF) as usize).min(out_len - out.len());
             if word & 0x8000_0000 != 0 {
                 if p + 68 > packed.len() {
                     return Err("WIA: RVZ junk seed runs past the end of the chunk".into());
@@ -425,12 +426,10 @@ impl WiaReader {
             return Ok(());
         }
 
-        let mut raw = vec![0u8; size];
         self.file
             .seek(SeekFrom::Start(offset))
             .map_err(|e| format!("WIA seek: {e}"))?;
-        self.file
-            .read_exact(&mut raw)
+        let raw = read_vec(&mut self.file, size as u64)
             .map_err(|e| format!("WIA read: {e}"))?;
 
         // Packed groups decompress to packed_size first, then decode to the chunk.
@@ -560,9 +559,8 @@ impl WiaReader {
             return Ok(());
         }
 
-        let mut raw = vec![0u8; size];
         self.file.seek(SeekFrom::Start(offset)).map_err(|e| format!("WIA seek: {e}"))?;
-        self.file.read_exact(&mut raw).map_err(|e| format!("WIA read: {e}"))?;
+        let raw = read_vec(&mut self.file, size as u64).map_err(|e| format!("WIA read: {e}"))?;
 
         // Exception lists sit ahead of the payload, so a group decompresses to the
         // payload plus however many exceptions it carries. A list can hold 65535

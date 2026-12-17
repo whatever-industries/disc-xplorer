@@ -251,7 +251,13 @@ pub(crate) fn iso_resolve<T: ISO9660Reader>(fs: &ISO9660<T>, path: &str, ns: Nam
         let mut collecting = false;
         let mut complete = false;
         for part in dir.contents() {
-            let part = part.map_err(|e| format!("Read error: {e}"))?;
+            let part = match part {
+                Ok(part) => part,
+                // Damage elsewhere in the folder does not matter, but among the
+                // parts it could hide one of them.
+                Err(_) if !collecting => continue,
+                Err(e) => return Err(format!("Read error: {e}")),
+            };
             let same = part.identifier() == entry.identifier()
                 && part.header().file_flags.bits() & 0x04 == entry.header().file_flags.bits() & 0x04
                 && match (&entry, &part) { (DirectoryEntry::File(a), DirectoryEntry::File(b)) => a.version == b.version, _ => false };

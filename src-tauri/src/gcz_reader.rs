@@ -65,8 +65,8 @@ impl GczReader {
         let block_size = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as u64;
         let num_blocks = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
 
-        if block_size == 0 {
-            return Err("GCZ: invalid block_size=0".to_string());
+        if block_size == 0 || block_size > crate::listing::MAX_BLOCK {
+            return Err(format!("GCZ: invalid block_size={block_size}"));
         }
         if num_blocks == 0 || num_blocks > MAX_BLOCKS {
             return Err(format!("GCZ: implausible block count {num_blocks}"));
@@ -104,7 +104,8 @@ impl GczReader {
             return Ok(());
         }
         let i = idx as usize;
-        let ptr = self.pointers[i];
+        let ptr = *self.pointers.get(i).ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidData, format!("GCZ: block {idx} is not in the table")))?;
         let plain = ptr & UNCOMPRESSED_FLAG != 0;
         let offset = ptr & !UNCOMPRESSED_FLAG;
 
@@ -124,14 +125,14 @@ impl GczReader {
         }
 
         self.file.seek(SeekFrom::Start(self.data_start + offset))?;
-        let mut comp = vec![0u8; len];
-        self.file.read_exact(&mut comp)?;
+        let comp = crate::listing::read_vec(&mut self.file, len as u64)?;
 
         let block = if plain {
             comp
         } else {
             let mut out = Vec::with_capacity(self.block_size as usize);
             ZlibDecoder::new(&comp[..])
+                .take(self.block_size)
                 .read_to_end(&mut out)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             out

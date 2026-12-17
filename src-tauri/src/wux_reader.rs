@@ -59,11 +59,10 @@ impl WuxReader {
         }
 
         let total_bytes = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-        let num_sectors = (total_bytes + sector_size - 1) / sector_size;
+        let num_sectors = total_bytes.div_ceil(sector_size);
 
         f.seek(SeekFrom::Start(0x20)).map_err(|e| format!("WUX index seek: {e}"))?;
-        let mut raw = vec![0u8; num_sectors as usize * 4];
-        f.read_exact(&mut raw).map_err(|e| format!("WUX index read: {e}"))?;
+        let raw = crate::listing::read_vec(&mut f, num_sectors.saturating_mul(4)).map_err(|e| format!("WUX index read: {e}"))?;
 
         let index_table: Vec<u32> = raw.chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))

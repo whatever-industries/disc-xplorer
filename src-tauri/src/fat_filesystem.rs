@@ -177,7 +177,9 @@ impl<F: Read + Seek> FatFs<F> {
         };
         let mut out = Vec::new();
         for cl in chain {
-            out.extend_from_slice(&self.read_cluster(cl)?.0);
+            let (data, filled) = self.read_cluster(cl)?;
+            if filled < data.len() { crate::listing::damaged("The image ends inside this folder"); }
+            out.extend_from_slice(&data);
         }
         Ok(out)
     }
@@ -263,6 +265,7 @@ impl<F: Read + Seek> FatFs<F> {
                 deleted,
             });
         }
+        crate::listing::rename_deleted(&mut out, |e| (&mut e.name, e.deleted));
         Ok(out)
     }
 

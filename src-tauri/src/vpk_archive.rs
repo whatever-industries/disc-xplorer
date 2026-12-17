@@ -97,10 +97,9 @@ impl VpkArchive {
             return Err("VPK: version 2 header is truncated".into());
         }
 
-        let mut tree = vec![0u8; tree_size];
         file.seek(SeekFrom::Start(header_len))
             .map_err(|e| format!("VPK seek: {e}"))?;
-        file.read_exact(&mut tree)
+        let tree = crate::listing::read_vec(&mut file, tree_size as u64)
             .map_err(|e| format!("VPK directory: {e}"))?;
 
         let mut files = BTreeMap::new();

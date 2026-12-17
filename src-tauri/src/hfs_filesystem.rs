@@ -203,14 +203,38 @@ fn mac_date(ts: u32) -> String {
 
 // Offset table: entry i is at bytes [510-i*2 .. 512-i*2] (big-endian u16).
 fn bt_entry(node: &[u8], i: usize) -> usize {
-    u16_be(node, 510 - i * 2) as usize
+    510usize.checked_sub(i * 2).map_or(usize::MAX, |at| u16_be(node, at) as usize)
 }
 
-// Record i spans [bt_entry(i) .. bt_entry(i+1)]
+// Record i spans [bt_entry(i) .. bt_entry(i+1)]. Empty when the node is damaged.
 fn bt_record(node: &[u8], i: usize) -> &[u8] {
     let s = bt_entry(node, i);
     let e = bt_entry(node, i + 1);
-    &node[s..e.min(node.len())]
+    node.get(s..e.min(node.len())).unwrap_or_default()
+}
+
+// Kind byte of a node holding catalog records, and of every other node.
+const LEAF_NODE: u8 = 0xFF;
+// Far more nodes than any catalog has.
+const MAX_NODES: u64 = 200_000;
+
+// A catalog leaf record, split into its key and data.
+struct CatalogRecord<'a> {
+    parent: u32,
+    name: &'a [u8],
+    data: &'a [u8],
+}
+
+// Catalog key: [0]=keyLen [1]=reserved [2-5]=parentID [6]=nameLen [7+]=name.
+// Data starts after the key, padded to an even offset.
+fn catalog_record(rec: &[u8]) -> Option<CatalogRecord<'_>> {
+    let key_total = (1 + *rec.first()? as usize).next_multiple_of(2);
+    let name_len = *rec.get(6)? as usize;
+    Some(CatalogRecord {
+        parent: u32_be(rec, 2),
+        name: rec.get(7..7 + name_len)?,
+        data: rec.get(key_total..).filter(|d| !d.is_empty())?,
+    })
 }
 
 // (file ID, first allocation block covered) → that record's extents.
@@ -279,6 +303,9 @@ impl HfsFs {
         if sig != 0xD2D7 && sig != 0x4244 {
             return Err(format!("Unknown HFS MDB signature: {sig:#06x}"));
         }
+        if !looks_like_mdb(&buf) {
+            return Err("Damaged HFS volume header".to_string());
+        }
 
         let al_bl_st   = u16_be(&buf, 0x1C) as u64;
         let al_blk_sz  = u32_be(&buf, 0x14) as u64;
@@ -321,7 +348,8 @@ impl HfsFs {
         }
         let first_leaf = u32_be(hdr, 10);
         let node_sz    = u16_be(hdr, 18) as u64;
-        let node_sz    = if node_sz == 0 { 512 } else { node_sz };
+        // HFS fixes this at 512, which is also the least the reader can use.
+        let node_sz    = if node_sz < 512 || node_sz > 32768 { 512 } else { node_sz };
 
         let mut fs = HfsFs {
             file,
@@ -369,12 +397,8 @@ impl HfsFs {
         while node_num != 0 && nodes < 16 && jp + roman < 64 {
             let Ok(node) = self.read_node(node_num) else { break };
             let num_recs = u16_be(&node, 10) as usize;
-            for i in 0..num_recs {
-                let rec = bt_record(&node, i);
-                if rec.len() < 8 { continue; }
-                let name_len = rec[6] as usize;
-                if rec.len() < 7 + name_len { continue; }
-                let raw = &rec[7..7 + name_len];
+            for i in 0..num_recs.min(255) {
+                let Some(CatalogRecord { name: raw, .. }) = catalog_record(bt_record(&node, i)) else { continue };
                 if !raw.iter().any(|&b| b >= 0x80) { continue; } // pure ASCII: no vote
                 let (decoded, _, had_err) = SHIFT_JIS.decode(raw);
                 // Two full-width kana, not one, and not kanji. Accented Latin in
@@ -414,8 +438,8 @@ impl HfsFs {
     }
 
     // Map byte offset within the catalog file to user-data byte position.
-    fn catalog_ud(&self, file_offset: u64) -> u64 {
-        self.extent_ud(&self.cat_ext, file_offset).unwrap_or(0) // should not be missing
+    fn catalog_ud(&self, file_offset: u64) -> Result<u64, String> {
+        self.extent_ud(&self.cat_ext, file_offset).ok_or_else(|| "Incomplete HFS allocation map.".into())
     }
 
     // Map a byte offset within a file made of `extents` to a user-data position.
@@ -478,7 +502,7 @@ impl HfsFs {
 
     fn read_node(&mut self, node_num: u32) -> Result<Vec<u8>, String> {
         let file_off = node_num as u64 * self.node_sz;
-        let ud = self.catalog_ud(file_off);
+        let ud = self.catalog_ud(file_off)?;
         let mut buf = vec![0u8; self.node_sz as usize];
         read_ud(&mut self.file, self.track_offset, self.user_data_offset, ud, &mut buf)?;
         Ok(buf)
@@ -486,136 +510,105 @@ impl HfsFs {
 
     // ── Catalog scanning ──────────────────────────────────────────────────────
 
-    // Walk leaf node chain looking for records with parentID == dir_cnid.
-    fn scan_dir(&mut self, dir_cnid: u32) -> Result<Vec<DiscEntry>, String> {
-        let mut result: Vec<DiscEntry> = Vec::new();
-        let mut node_num = self.first_leaf;
-
-        loop {
-            if node_num == 0 {
-                break;
-            }
-            let node = self.read_node(node_num)?;
-            let flink = u32_be(&node, 0);
-            let num_recs = u16_be(&node, 10) as usize;
-
-            let mut stop = false;
-            for i in 0..num_recs {
-                let rec = bt_record(&node, i);
-                if rec.len() < 8 {
+    // Give `visit` each record in folder `parent` until it returns something,
+    // along with the node and index it is at.
+    //
+    // Leaf nodes are sorted and chained, so this normally stops at the end of
+    // the folder. One bad node would cut off everything after it, so when the
+    // chain breaks the remaining nodes of the catalog are searched as well.
+    fn find_record<R>(
+        &mut self,
+        parent: u32,
+        mut visit: impl FnMut(u32, usize, &CatalogRecord) -> Option<R>,
+    ) -> Result<Option<R>, String> {
+        let mut visited = std::collections::HashSet::new();
+        let mut number = self.first_leaf;
+        let mut broken = None;
+        while number != 0 {
+            if !visited.insert(number) { broken = Some("Damaged HFS catalog".to_string()); break; }
+            let node = match self.read_node(number) {
+                Ok(node) if node[8] == LEAF_NODE => node,
+                Ok(_) => { broken = Some("Damaged HFS catalog".to_string()); break; }
+                Err(e) => { broken = Some(e); break; }
+            };
+            let count = u16_be(&node, 10) as usize;
+            let mut past = false;
+            for i in 0..count.min(255) {
+                let Some(record) = catalog_record(bt_record(&node, i)) else {
+                    crate::listing::damaged("Damaged HFS catalog record");
                     continue;
-                }
-                // Catalog key: [0]=keyLen [1]=reserved [2-5]=parentID [6]=nameLen [7+]=name
-                let key_len   = rec[0] as usize;
-                let parent_id = u32_be(rec, 2);
-                if parent_id < dir_cnid {
-                    continue;
-                }
-                if parent_id > dir_cnid {
-                    stop = true;
-                    break;
-                }
-                let name_len = rec[6] as usize;
-                if rec.len() < 7 + name_len {
-                    continue;
-                }
-                let name = decode_mac(&rec[7..7 + name_len], self.encoding);
-
-                // Data starts after key, padded to even offset
-                let key_total = 1 + key_len + (1 + key_len) % 2;
-                if rec.len() <= key_total + 2 {
-                    continue;
-                }
-                let data = &rec[key_total..];
-                if data.is_empty() { continue; }
-                let rec_type = data[0];
-
-                let entry = match rec_type {
-                    // Directory record
-                    1 if data.len() >= 18 => {
-                        let cnid     = u32_be(data, 6);
-                        let mod_date = u32_be(data, 14);
-                        DiscEntry {
-                            is_xa: false,
-                            deleted: false,
-                            name,
-                            is_dir: true,
-                            lba: cnid,
-                            size: 0,
-                            size_bytes: 0,
-                            modified: mac_date(mod_date),
-                        }
-                    }
-                    // File record
-                    2 if data.len() >= 52 => {
-                        let cnid     = u32_be(data, 20);
-                        let lgl_len  = u32_be(data, 26);
-                        let mod_date = u32_be(data, 48);
-                        DiscEntry {
-                            is_xa: false,
-                            deleted: false,
-                            name,
-                            is_dir: false,
-                            lba: cnid,
-                            size: lgl_len.into(),
-                            size_bytes: lgl_len.into(),
-                            modified: mac_date(mod_date),
-                        }
-                    }
-                    _ => continue,
                 };
-                result.push(entry);
+                // Only trust the sort order while the records follow it.
+                past = record.parent > parent;
+                if record.parent != parent { continue; }
+                if let Some(found) = visit(number, i, &record) { return Ok(Some(found)); }
             }
-
-            if stop {
-                break;
-            }
-            node_num = flink;
+            if past { return Ok(None); }
+            number = u32_be(&node, 0);
         }
+        let Some(error) = broken else { return Ok(None) };
+        let blocks: u64 = self.cat_ext.iter().map(|e| e.1).sum();
+        let nodes = (blocks * self.al_blk_sz / self.node_sz).min(MAX_NODES) as u32;
+        let mut readable = visited.len() > 1;
+        for number in 1..nodes {
+            if !visited.insert(number) { continue; }
+            let Ok(node) = self.read_node(number) else { continue };
+            // Leaves are at height 1.
+            if node[8] != LEAF_NODE || node[9] != 1 { continue; }
+            readable = true;
+            for i in 0..(u16_be(&node, 10) as usize).min(255) {
+                let Some(record) = catalog_record(bt_record(&node, i)) else { continue };
+                if record.parent != parent { continue; }
+                if let Some(found) = visit(number, i, &record) { return Ok(Some(found)); }
+            }
+        }
+        if !readable { return Err(error); }
+        crate::listing::damaged(error);
+        Ok(None)
+    }
 
+    // The contents of the folder with this CNID.
+    fn scan_dir(&mut self, dir_cnid: u32) -> Result<Vec<DiscEntry>, String> {
+        let encoding = self.encoding;
+        let mut result: Vec<DiscEntry> = Vec::new();
+        // A damaged catalog can hold an older copy of a node.
+        let mut seen = std::collections::HashSet::new();
+        self.find_record(dir_cnid, |_, _, record| {
+            let data = record.data;
+            let (is_dir, cnid, size, date) = match data[0] {
+                1 if data.len() >= 18 => (true, u32_be(data, 6), 0, u32_be(data, 14)),
+                2 if data.len() >= 52 => (false, u32_be(data, 20), u32_be(data, 26), u32_be(data, 48)),
+                _ => return None,
+            };
+            if seen.insert((record.name.to_vec(), cnid)) {
+                result.push(DiscEntry {
+                    is_xa: false,
+                    deleted: false,
+                    name: decode_mac(record.name, encoding),
+                    is_dir,
+                    lba: cnid,
+                    size: size.into(),
+                    size_bytes: size.into(),
+                    modified: mac_date(date),
+                });
+            }
+            None::<()>
+        })?;
         Ok(result)
     }
 
     // Find CNID of a direct child of parent_cnid with the given name.
     fn find_cnid(&mut self, parent_cnid: u32, child_name: &str) -> Result<u32, String> {
-        let mut node_num = self.first_leaf;
-        loop {
-            if node_num == 0 {
-                break;
+        let encoding = self.encoding;
+        self.find_record(parent_cnid, |_, _, record| {
+            let data = record.data;
+            if !decode_mac(record.name, encoding).eq_ignore_ascii_case(child_name) { return None; }
+            match data[0] {
+                1 if data.len() >= 10 => Some(u32_be(data, 6)),
+                2 if data.len() >= 24 => Some(u32_be(data, 20)),
+                _ => None,
             }
-            let node = self.read_node(node_num)?;
-            let flink = u32_be(&node, 0);
-            let num_recs = u16_be(&node, 10) as usize;
-
-            let mut stop = false;
-            for i in 0..num_recs {
-                let rec = bt_record(&node, i);
-                if rec.len() < 8 {
-                    continue;
-                }
-                let key_len   = rec[0] as usize;
-                let parent_id = u32_be(rec, 2);
-                if parent_id < parent_cnid { continue; }
-                if parent_id > parent_cnid { stop = true; break; }
-                let name_len = rec[6] as usize;
-                if rec.len() < 7 + name_len { continue; }
-                let name = decode_mac(&rec[7..7 + name_len], self.encoding);
-                if !name.eq_ignore_ascii_case(child_name) { continue; }
-
-                let key_total = 1 + key_len + (1 + key_len) % 2;
-                if rec.len() <= key_total { continue; }
-                let data = &rec[key_total..];
-                if data.is_empty() { continue; }
-                match data[0] {
-                    1 if data.len() >= 10 => return Ok(u32_be(data, 6)),
-                    2 if data.len() >= 24 => return Ok(u32_be(data, 20)),
-                    _ => {}
-                }
-            }
-            if stop { break; }
-            node_num = flink;
-        }
-        Err(format!("Not found: '{child_name}'"))
+        })?.ok_or_else(|| format!("Not found: '{child_name}'"))
     }
 
     // Resolve a slash-separated path to the CNID of the target directory.
@@ -679,49 +672,48 @@ impl HfsFs {
         let root = path.is_empty();
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let parent_cnid = if root { 1 } else if parent.is_empty() { HFS_ROOT_CNID } else { self.resolve(parent)? };
-        let mut node_num = self.first_leaf;
-        let mut visited = std::collections::HashSet::new();
-        while node_num != 0 {
-            if visited.len() >= 200_000 || !visited.insert(node_num) { return Err("Invalid HFS catalog chain.".into()); }
-            let node = self.read_node(node_num)?;
-            for i in 0..u16_be(&node,10) as usize {
-                let rec = bt_record(&node,i);
-                if rec.len() < 8 || u32_be(rec,2) != parent_cnid { continue; }
-                let name_len = rec[6] as usize;
-                if rec.len() < 7 + name_len { continue; }
-                if !root && !decode_mac(&rec[7..7+name_len],self.encoding).eq_ignore_ascii_case(name) { continue; }
-                let key_len = rec[0] as usize;
-                let key_total = 1 + key_len + (1 + key_len) % 2;
-                let Some(data) = rec.get(key_total..) else { continue; };
-                if data.len() < 10 { continue; }
-                if root && (data[0] != 1 || u32_be(data,6) != HFS_ROOT_CNID) { continue; }
-                if data[0] == 1 {
-                    // A record can cross allocation boundaries in the catalog.
-                    let mut offset = node_num as u64 * self.node_sz + bt_entry(&node,i) as u64;
-                    let mut remaining = rec.len() as u64;
-                    let mut ranges = Vec::new();
-                    while remaining > 0 {
-                        let at = self.catalog_ud(offset);
-                        if at == 0 { return Err("Incomplete HFS allocation map.".into()); }
-                        let len = remaining.min(self.al_blk_sz - offset % self.al_blk_sz);
-                        ranges.push((at,len)); offset += len; remaining -= len;
-                    }
-                    return crate::entry_tools::Location::from_track_bytes(true,rec.len() as u64,ranges,UD_PER_SECTOR);
+        let encoding = self.encoding;
+        enum Found { Folder(u32, usize), File(u32, u64, Vec<(u64, u64)>) }
+        let found = self.find_record(parent_cnid, |node, i, record| {
+            let data = record.data;
+            if data.len() < 10 { return None; }
+            if root && (data[0] != 1 || u32_be(data, 6) != HFS_ROOT_CNID) { return None; }
+            if !root && !decode_mac(record.name, encoding).eq_ignore_ascii_case(name) { return None; }
+            match data[0] {
+                1 => Some(Found::Folder(node, i)),
+                2 if data.len() >= 86 => Some(Found::File(u32_be(data, 20), u32_be(data, 26) as u64, extent_record(&data[74..]))),
+                _ => None,
+            }
+        })?;
+        match found {
+            Some(Found::Folder(number, i)) => {
+                let node = self.read_node(number)?;
+                let length = bt_record(&node, i).len() as u64;
+                // A record can cross allocation boundaries in the catalog.
+                let mut offset = number as u64 * self.node_sz + bt_entry(&node, i) as u64;
+                let mut remaining = length;
+                let mut ranges = Vec::new();
+                while remaining > 0 {
+                    let at = self.catalog_ud(offset)?;
+                    let len = remaining.min(self.al_blk_sz - offset % self.al_blk_sz);
+                    ranges.push((at, len));
+                    offset += len;
+                    remaining -= len;
                 }
-                if data[0] != 2 || data.len() < 86 { continue; }
-                let length = u32_be(data,26) as u64;
+                crate::entry_tools::Location::from_track_bytes(true, length, ranges, UD_PER_SECTOR)
+            }
+            Some(Found::File(cnid, length, first)) => {
                 let mut remaining = length;
                 let mut ranges = Vec::new();
                 // Refuses a partial map rather than inventing a final sector.
-                for (start, count) in self.all_extents(u32_be(data, 20), extent_record(&data[74..]), length)? {
+                for (start, count) in self.all_extents(cnid, first, length)? {
                     let len = remaining.min(count * self.al_blk_sz);
-                    if len > 0 { ranges.push((self.ab_to_ud(start),len)); remaining -= len; }
+                    if len > 0 { ranges.push((self.ab_to_ud(start), len)); remaining -= len; }
                 }
-                return crate::entry_tools::Location::from_track_bytes(false,length,ranges,UD_PER_SECTOR);
+                crate::entry_tools::Location::from_track_bytes(false, length, ranges, UD_PER_SECTOR)
             }
-            node_num = u32_be(&node,0);
+            None => Err(format!("File not found: {file_path}")),
         }
-        Err(format!("File not found: {file_path}"))
     }
 
     // ── Internal: find file extents ───────────────────────────────────────────
@@ -732,39 +724,15 @@ impl HfsFs {
         parent_cnid: u32,
         name: &str,
     ) -> Result<(u32, Vec<(u64, u64)>), String> {
-        let mut node_num = self.first_leaf;
-        loop {
-            if node_num == 0 { break; }
-            let node = self.read_node(node_num)?;
-            let flink = u32_be(&node, 0);
-            let num_recs = u16_be(&node, 10) as usize;
-            let mut stop = false;
-            for i in 0..num_recs {
-                let rec = bt_record(&node, i);
-                if rec.len() < 8 { continue; }
-                let key_len   = rec[0] as usize;
-                let parent_id = u32_be(rec, 2);
-                if parent_id < parent_cnid { continue; }
-                if parent_id > parent_cnid { stop = true; break; }
-                let name_len = rec[6] as usize;
-                if rec.len() < 7 + name_len { continue; }
-                if !decode_mac(&rec[7..7 + name_len], self.encoding).eq_ignore_ascii_case(name) { continue; }
-
-                let key_total = 1 + key_len + (1 + key_len) % 2;
-                if rec.len() <= key_total { continue; }
-                let data = &rec[key_total..];
-                if data.is_empty() || data[0] != 2 || data.len() < 86 { continue; }
-
-                let lgl_len = u32_be(data, 26);
-                // Data fork extents: 3 × (u16 start, u16 count) at data offset 74
-                let first = extent_record(&data[74..]);
-                let cnid = u32_be(data, 20);
-                return Ok((lgl_len, self.all_extents(cnid, first, lgl_len as u64)?));
-            }
-            if stop { break; }
-            node_num = flink;
-        }
-        Err(format!("File not found: '{name}'"))
+        let encoding = self.encoding;
+        let (cnid, length, first) = self.find_record(parent_cnid, |_, _, record| {
+            let data = record.data;
+            if data[0] != 2 || data.len() < 86 { return None; }
+            if !decode_mac(record.name, encoding).eq_ignore_ascii_case(name) { return None; }
+            // Data fork extents: 3 × (u16 start, u16 count) at data offset 74
+            Some((u32_be(data, 20), u32_be(data, 26), extent_record(&data[74..])))
+        })?.ok_or_else(|| format!("File not found: '{name}'"))?;
+        Ok((length, self.all_extents(cnid, first, length as u64)?))
     }
 }
 
