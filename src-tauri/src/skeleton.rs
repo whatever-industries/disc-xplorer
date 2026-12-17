@@ -25,7 +25,7 @@ fn input_cue(path: &Path) -> Result<String, String> {
     if path.to_string_lossy().contains(['"', '\r', '\n']) { return Err("This image path cannot be represented in a CUE sheet.".into()); }
     let text = match ext_of(&path).as_str() {
         "iso" => format!("FILE \"{}\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n", path.to_string_lossy()),
-        "cue" => fs::read_to_string(&path).map_err(|e| e.to_string())?,
+        "cue" => super::cdtext::read_cue(&path).map_err(|e| e.to_string())?,
         _ => return Err("Skeleton creation supports ISO and CUE/BIN images.".into()),
     };
     let mut result = String::new();

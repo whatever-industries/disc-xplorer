@@ -193,7 +193,7 @@ impl Inspection {
                 "The CUE exceeds the 1 MiB inspection limit.",
             ));
         }
-        let text = fs::read_to_string(cue)
+        let text = cdtext::read_cue(cue)
             .map_err(|e| ApiError::new("file_unavailable", e.to_string()))?;
         let parent = cue.parent().ok_or_else(invalid)?;
         let mut bins = BTreeSet::new();

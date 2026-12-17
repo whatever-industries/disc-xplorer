@@ -361,7 +361,7 @@ fn image_stamps(image: &Path) -> Option<Vec<ImageStamp>> {
         if stamps[0].len > 1024 * 1024 {
             return None;
         }
-        let cue = fs::read_to_string(image).ok()?;
+        let cue = crate::cdtext::read_cue(image).ok()?;
         for line in cue
             .lines()
             .map(str::trim_start)

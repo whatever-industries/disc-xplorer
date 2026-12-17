@@ -50,7 +50,7 @@ impl AudioDisc {
         {
             return Err("A complete audio BIN/CUE image is required.".into());
         }
-        let cue = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let cue = crate::cdtext::read_cue(path).map_err(|e| e.to_string())?;
         for line in cue.lines() {
             let mut words = line.split_whitespace();
             match words

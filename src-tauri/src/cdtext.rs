@@ -142,11 +142,35 @@ fn pack_crc(pack: &[u8]) -> u16 {
     !crc
 }
 
-/// Text is Latin-1 unless the SIZE_INFO pack says otherwise; the alternative in
-/// practice is MS-JIS on Japanese discs, which is not handled here. Decoding
-/// byte-by-byte keeps a wrong guess to mangled accents rather than lost data.
-fn latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+/// CD-TEXT is Latin-1, or Shift-JIS on Japanese discs. Both allow nearly any
+/// bytes, so look for a Shift-JIS kana or full-width lead byte: Latin-1 has no
+/// printable character there. A wrong guess mangles letters but loses nothing.
+fn encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    let japanese = bytes.iter().any(|b| matches!(b, 0x81..=0x83))
+        && !encoding_rs::SHIFT_JIS.decode_without_bom_handling(bytes).1;
+    if japanese { encoding_rs::SHIFT_JIS } else { encoding_rs::WINDOWS_1252 }
+}
+
+fn decode(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> String {
+    encoding.decode_without_bom_handling(bytes).0.into_owned()
+}
+
+/// Read a cue sheet. redumper copies a disc's CD-TEXT into it byte for byte, so
+/// a sheet can hold Latin-1 or Shift-JIS titles next to UTF-8 file names. Each
+/// line is decoded by itself.
+pub fn read_cue(path: &Path) -> std::io::Result<String> {
+    let bytes = match String::from_utf8(std::fs::read(path)?) {
+        Ok(text) => return Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text)),
+        Err(e) => e.into_bytes(),
+    };
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let lines = || bytes.split_inclusive(|&b| b == b'\n');
+    let foreign: Vec<u8> = lines().filter(|l| std::str::from_utf8(l).is_err()).flatten().copied().collect();
+    let encoding = encoding(&foreign);
+    Ok(lines().map(|l| match std::str::from_utf8(l) {
+        Ok(text) => text.to_string(),
+        Err(_) => decode(l, encoding),
+    }).collect())
 }
 
 /// Some sources prefix the packs with the 4-byte READ TOC response header (a
@@ -220,6 +244,7 @@ pub fn parse_packs(data: &[u8], last_track: Option<u8>) -> CdText {
         if !kind.is_text() || stream.is_empty() {
             continue;
         }
+        let encoding = encoding(&stream);
         let mut track = first_track.unwrap_or(0);
         let mut previous: Option<String> = None;
         for field in stream.split(|&b| b == 0) {
@@ -238,7 +263,7 @@ pub fn parse_packs(data: &[u8], last_track: Option<u8>) -> CdText {
                     }
                 }
             } else {
-                latin1(field)
+                decode(field, encoding)
             };
 
             if track == 0 {
@@ -265,7 +290,7 @@ pub fn parse_packs(data: &[u8], last_track: Option<u8>) -> CdText {
 /// `TRACK` for that track. The binary file wins where both exist, since it is
 /// the disc's own copy; inline lines fill anything it does not cover.
 pub fn from_cue(cue_path: &Path, last_track: Option<u8>) -> CdText {
-    let Ok(text) = std::fs::read_to_string(cue_path) else {
+    let Ok(text) = read_cue(cue_path) else {
         return CdText::default();
     };
     let dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
@@ -321,7 +346,8 @@ pub fn from_cue(cue_path: &Path, last_track: Option<u8>) -> CdText {
 
 fn quoted(line: &str) -> Option<&str> {
     let start = line.find('"')? + 1;
-    let end = line[start..].find('"')? + start;
+    // Nothing escapes a quote inside a title, so the last one ends it.
+    let end = line[start..].rfind('"')? + start;
     Some(&line[start..end])
 }
 
@@ -469,6 +495,26 @@ mod tests {
         assert_eq!(t.tracks[&2].performer.as_deref(), Some("Guest Artist"));
         // FILE carries a quoted name too and must not be mistaken for a field.
         assert_ne!(t.disc.title.as_deref(), Some("disc.bin"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // What redumper writes: the disc's own bytes inside a UTF-8 sheet.
+    #[test]
+    fn a_cue_holding_the_discs_own_encoding_still_opens() {
+        let d = temp_dir("encoding");
+        std::fs::write(d.join("Café.bin"), vec![0; 2352]).unwrap();
+        let cue = d.join("disc.cue");
+        for (title, expected) in [
+            (&b"Caf\xE9 \"Ol\xE9\" It\x92s"[..], "Café \"Olé\" It’s"),
+            (&b"\x83e\x83X\x83g \x8A\xBF\x8E\x9A"[..], "テスト 漢字"),
+        ] {
+            let sheet = [&b"\xEF\xBB\xBFFILE \"Caf\xC3\xA9.bin\" BINARY\r\n  TRACK 01 AUDIO\r\n    TITLE \""[..], title,
+                b"\"\r\n    INDEX 01 00:00:00\r\n"].concat();
+            std::fs::write(&cue, sheet).unwrap();
+            assert_eq!(from_cue(&cue, Some(1)).track_title(1), Some(expected));
+            let tracks = crate::get_cue_tracks(cue.to_string_lossy().into()).unwrap();
+            assert_eq!((tracks.len(), tracks[0].num_sectors), (1, 1));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

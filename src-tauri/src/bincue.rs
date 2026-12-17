@@ -131,7 +131,7 @@ fn quoted(line: &str) -> Option<&str> {
 
 /// Read a cue sheet and everything needed to repackage it.
 pub fn parse(cue_path: &Path) -> Result<CueSheet, String> {
-    let text = std::fs::read_to_string(cue_path).map_err(|e| format!("Cannot read CUE: {e}"))?;
+    let text = crate::cdtext::read_cue(cue_path).map_err(|e| format!("Cannot read CUE: {e}"))?;
     parse_text(cue_path, &text)
 }
 

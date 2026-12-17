@@ -830,7 +830,7 @@ fn case_insensitive_sibling(dir: &Path, wanted: &str) -> Option<PathBuf> {
 }
 
 fn parse_cue_for_data_track(cue_path: &Path) -> Result<DataTrack, String> {
-    let text = fs::read_to_string(cue_path)
+    let text = cdtext::read_cue(cue_path)
         .map_err(|e| format!("Cannot read CUE: {e}"))?;
     let cue_dir = cue_path.parent().unwrap_or(Path::new("."));
 
@@ -964,7 +964,7 @@ fn has_pvd(track: &DataTrack) -> bool {
 
 // Returns all data tracks from a CUE sheet, ordered as they appear.
 fn parse_cue_all_data_tracks(cue_path: &Path) -> Result<Vec<DataTrack>, String> {
-    let text = fs::read_to_string(cue_path).map_err(|e| format!("Cannot read CUE: {e}"))?;
+    let text = cdtext::read_cue(cue_path).map_err(|e| format!("Cannot read CUE: {e}"))?;
     let cue_dir = cue_path.parent().unwrap_or(Path::new("."));
 
     let mut cur_bin: Option<PathBuf> = None;
@@ -4823,7 +4823,7 @@ struct RawCueTrack {
 #[allow(unused_assignments)]
 fn get_cue_tracks(cue_path: String) -> Result<Vec<TrackInfo>, String> {
     let path = Path::new(&cue_path);
-    let text = fs::read_to_string(path)
+    let text = cdtext::read_cue(path)
         .map_err(|e| format!("Cannot read CUE: {e}"))?;
     let cue_dir = path.parent().unwrap_or(Path::new("."));
 
@@ -10031,7 +10031,7 @@ fn find_cue_for_bin(bin_path: String) -> Option<String> {
         if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("cue")) {
             continue;
         }
-        if let Ok(text) = fs::read_to_string(&path) {
+        if let Ok(text) = cdtext::read_cue(&path) {
             let referenced = text.lines().any(|l| {
                 let t = l.trim();
                 t.to_uppercase().starts_with("FILE ")

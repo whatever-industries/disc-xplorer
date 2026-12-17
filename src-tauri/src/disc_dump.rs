@@ -519,7 +519,7 @@ fn cleanup_scram(options: &DumpOptions, job: &DumpJob) -> Result<bool, String> {
     // replaced by a link after redumper exited. Check every CUE-referenced BIN.
     let cue = output.join(format!("{}.cue", job.name));
     if regular_file_len(&cue).is_none_or(|len| len > 1024 * 1024) { return Ok(false); }
-    let cue = std::fs::read_to_string(cue).map_err(|e| e.to_string())?;
+    let cue = super::cdtext::read_cue(&cue).map_err(|e| e.to_string())?;
     let mut tracks = 0;
     for line in cue.lines().map(str::trim).filter(|line| line.starts_with("FILE ")) {
         let Some(name) = super::extract_quoted(line) else { return Ok(false); };
