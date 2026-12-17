@@ -42,6 +42,10 @@ pub struct CdiFs {
     pub volume_id: String,
 }
 
+// Larger than any real folder; a damaged size must not run on through the disc.
+const MAX_FOLDER_BLOCKS: u64 = 4096;
+const MAX_BAD_BLOCKS: u32 = 16;
+
 impl CdiFs {
     pub fn new(
         mut file: File,
@@ -104,15 +108,7 @@ impl CdiFs {
 
     pub fn list_directory(&mut self, dir_path: &str) -> Result<Vec<DiscEntry>, String> {
         let lba = self.resolve_path(dir_path)?;
-        let buf = read_block(
-            &mut self.file,
-            self.track_offset,
-            self.user_data_offset,
-            self.lba_offset,
-            lba as u64,
-            self.descramble,
-        )?;
-        let mut entries = parse_dir_records(&buf)?;
+        let mut entries = self.read_folder(lba)?;
         // Report streaming (real-time / Form 2) files at their on-disc size
         // (2336 bytes/sector) so the listing matches what extraction produces.
         if self.user_data_offset == 24 {
@@ -185,18 +181,42 @@ impl CdiFs {
         Ok(())
     }
 
+    // Every entry of the folder at `lba`. Its first record describes the folder
+    // itself, including how many blocks it takes up.
+    fn read_folder(&mut self, lba: u32) -> Result<Vec<DiscEntry>, String> {
+        let mut entries = Vec::new();
+        let mut blocks = 1;
+        let mut failed = 0;
+        let mut i = 0;
+        while i < blocks {
+            match read_block(
+                &mut self.file, self.track_offset, self.user_data_offset, self.lba_offset,
+                lba as u64 + i, self.descramble,
+            ) {
+                Ok(buf) => {
+                    if i == 0 && buf[0] >= 34 && buf[32] == 1 && buf[33] == 0 {
+                        let size = u32::from_be_bytes([buf[14], buf[15], buf[16], buf[17]]);
+                        blocks = (size as u64).div_ceil(BLOCK_SIZE as u64).clamp(1, MAX_FOLDER_BLOCKS);
+                    }
+                    failed = 0;
+                    entries.extend(parse_dir_records(&buf));
+                }
+                Err(e) if i == 0 => return Err(e),
+                Err(e) => {
+                    crate::listing::damaged(e);
+                    failed += 1;
+                    if failed == MAX_BAD_BLOCKS { break; }
+                }
+            }
+            i += 1;
+        }
+        Ok(entries)
+    }
+
     fn resolve_path(&mut self, path: &str) -> Result<u32, String> {
         let mut lba = self.root_lba;
         for segment in path.split('/').filter(|s| !s.is_empty()) {
-            let buf = read_block(
-                &mut self.file,
-                self.track_offset,
-                self.user_data_offset,
-                self.lba_offset,
-                lba as u64,
-                self.descramble,
-            )?;
-            let entries = parse_dir_records(&buf)?;
+            let entries = self.read_folder(lba)?;
             lba = entries
                 .iter()
                 .find(|e| e.is_dir && e.name.eq_ignore_ascii_case(segment))
@@ -216,15 +236,7 @@ impl CdiFs {
         } else {
             self.resolve_path(dir_path)?
         };
-        let buf = read_block(
-            &mut self.file,
-            self.track_offset,
-            self.user_data_offset,
-            self.lba_offset,
-            dir_lba as u64,
-            self.descramble,
-        )?;
-        parse_dir_records(&buf)?
+        self.read_folder(dir_lba)?
             .iter()
             .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(file_name))
             .map(|e| (e.lba, e.size_bytes))
@@ -316,7 +328,8 @@ fn read_raw_xa_sector(
     Ok(out)
 }
 
-fn parse_dir_records(buf: &[u8; BLOCK_SIZE]) -> Result<Vec<DiscEntry>, String> {
+// The records in one block of a folder. Records never cross into the next block.
+fn parse_dir_records(buf: &[u8; BLOCK_SIZE]) -> Vec<DiscEntry> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
 
@@ -325,17 +338,13 @@ fn parse_dir_records(buf: &[u8; BLOCK_SIZE]) -> Result<Vec<DiscEntry>, String> {
         if record_len == 0 {
             break;
         }
-        if offset + record_len > BLOCK_SIZE {
+        if record_len < 33 || offset + record_len > BLOCK_SIZE {
+            crate::listing::damaged("Damaged CD-i folder");
             break;
         }
 
         let r = &buf[offset..offset + record_len];
         offset += record_len;
-
-        // Need at least 33 bytes for fixed-size fields
-        if r.len() < 33 {
-            continue;
-        }
 
         // File beginning LBN: bytes 6-9 (BP 7-10, 4 bytes BE)
         let file_lba = u32::from_be_bytes([r[6], r[7], r[8], r[9]]);
@@ -402,7 +411,7 @@ fn parse_dir_records(buf: &[u8; BLOCK_SIZE]) -> Result<Vec<DiscEntry>, String> {
         });
     }
 
-    Ok(entries)
+    entries
 }
 
 /// Peek at the volume descriptor at LBA 16 and return true if it uses the CD-i
@@ -486,6 +495,46 @@ mod tests {
         assert_eq!(entries[0].lba, 124);
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn folders_longer_than_a_block_are_read_in_full() {
+        let dir = crate::audio_export::TempDir::create(&std::env::temp_dir()).unwrap();
+        let path = dir.0.join("disc.bin");
+        let record = |name: &[u8], size: u32| {
+            let mut r = vec![0u8; (33 + name.len()).next_multiple_of(2) + 10];
+            r[0] = r.len() as u8;
+            r[6..10].copy_from_slice(&30u32.to_be_bytes());
+            r[14..18].copy_from_slice(&size.to_be_bytes());
+            r[32] = name.len() as u8;
+            r[33..33 + name.len()].copy_from_slice(name);
+            r
+        };
+        let write = |damage: Option<u8>| {
+            let mut image = vec![0u8; 32 * SECTOR_SIZE as usize];
+            let mut put = |lba: usize, at: usize, data: &[u8]| {
+                let start = lba * SECTOR_SIZE as usize + 24 + at;
+                image[start..start + data.len()].copy_from_slice(data);
+            };
+            put(16, 8, b"\x01CD-I ");
+            put(16, 164, &17u32.to_be_bytes());
+            put(17, 0, &20u32.to_be_bytes());
+            put(20, 0, &[record(&[0], 3 * 2048), record(b"FIRST", 5)].concat());
+            put(21, 0, &record(b"SECOND", 5));
+            put(22, 0, &record(b"THIRD", 5));
+            put(23, 0, &record(b"BEYOND", 5));
+            put(30, 0, b"hello");
+            if let Some(byte) = damage { put(21, 0, &[byte; 2048]); }
+            std::fs::write(&path, image).unwrap();
+            let mut fs = CdiFs::new(File::open(&path).unwrap(), 0, 24, 0, false).unwrap();
+            let (list, damage) = crate::listing::watch(|| fs.list_directory("/").unwrap());
+            let mut out = Vec::new();
+            fs.copy_file_to("/THIRD", &mut out).unwrap();
+            assert_eq!(out, b"hello");
+            (list.into_iter().map(|e| e.name).collect::<Vec<_>>(), damage.is_some())
+        };
+        assert_eq!(write(None), (["FIRST", "SECOND", "THIRD"].map(String::from).into(), false));
+        assert_eq!(write(Some(7)), (["FIRST", "THIRD"].map(String::from).into(), true));
     }
 
     #[test]
