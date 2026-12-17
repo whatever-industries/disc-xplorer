@@ -136,6 +136,55 @@ fn a_looping_or_short_path_table_still_lists() {
 }
 
 #[test]
+fn folders_only_the_path_table_names_are_found_and_opened() {
+    let scratch = Scratch::new();
+    let image = scratch.0.join("hidden.iso");
+    let folder = |lba: u32, parent: u32| vec![record(&[0], lba, 2048, 2), record(&[1], parent, 2048, 2)];
+    let mut root = dots(2048).to_vec();
+    root.extend([record(b"SEEN", 30, 2048, 2), file(b"ROOT.BIN")]);
+    let mut bytes = iso(&[root]);
+    let mut put = |lba: usize, records: Vec<Vec<u8>>| {
+        let records = records.concat();
+        bytes[lba * 2048..][..records.len()].copy_from_slice(&records);
+    };
+    put(30, folder(30, 24));
+    put(31, [folder(31, 24), vec![record(b"INNER", 32, 2048, 2), file(b"SECRET.BIN")]].concat());
+    put(32, [folder(32, 31), vec![file(b"DEEP.BIN")]].concat());
+    // STALE names a block that holds no folder, so it is not offered.
+    let mut table = Vec::new();
+    for (name, lba, parent) in [(&b"\0"[..], 24u32, 1u16), (b"HIDDEN", 31, 1), (b"SEEN", 30, 1), (b"STALE", 50, 1), (b"INNER", 32, 2)] {
+        table.extend([name.len() as u8, 0]);
+        table.extend(lba.to_le_bytes());
+        table.extend(parent.to_le_bytes());
+        table.extend_from_slice(name);
+        if name.len() % 2 == 1 { table.push(0); }
+    }
+    put(40, vec![table.clone()]);
+    both32(&mut bytes, 16 * 2048 + 132, table.len() as u32);
+    bytes[16 * 2048 + 140..16 * 2048 + 144].copy_from_slice(&40u32.to_le_bytes());
+    fs::write(&image, &bytes).unwrap();
+
+    let path = image.to_str().unwrap().to_string();
+    assert_eq!(unlisted_folders(path.clone()), ["/HIDDEN"]);
+    assert_eq!(list(&image, "/", "ISO 9660").0, ["SEEN", "ROOT.BIN"]);
+    assert_eq!(list(&image, "/HIDDEN", "ISO 9660").0, ["INNER", "SECRET.BIN"]);
+    assert_eq!(list(&image, "/hidden/inner", "ISO 9660").0, ["DEEP.BIN"]);
+    for missing in ["/STALE", "/HIDDENX", "/HIDDEN/NOPE"] {
+        assert!(list_disc_contents(path.clone(), missing.into(), Some("ISO 9660".into()), false).is_err(), "{missing}");
+    }
+    let dest = scratch.0.join("out");
+    let mut job = ExtractJob::default();
+    extract_directory(&path, "/HIDDEN", dest.to_str().unwrap(), Some("ISO 9660".into()), &mut job).unwrap();
+    assert!(job.report.failed.is_empty());
+    for name in ["SECRET.BIN", "INNER/DEEP.BIN"] { assert_eq!(fs::read(dest.join(name)).unwrap(), b"data"); }
+
+    // A folder listed by a directory is not hidden, whatever else is damaged.
+    bytes[40 * 2048..41 * 2048].fill(0xFF);
+    fs::write(&image, &bytes).unwrap();
+    assert!(unlisted_folders(path).is_empty());
+}
+
+#[test]
 fn a_broken_hfs_catalog_chain_is_searched_in_full() {
     let scratch = Scratch::new();
     let path = scratch.0.join("mac.bin");

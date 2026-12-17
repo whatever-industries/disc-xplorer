@@ -670,5 +670,6 @@
   "Choose destination for audio": "Scegli la destinazione dell’audio",
   "Export Album as FLAC + CUE": "Esporta album come FLAC + CUE",
   "This folder is damaged. Only the part that could be read is shown.": "Questa cartella è danneggiata. È mostrata solo la parte leggibile.",
-  "Folders that could not be fully read: {0}": "Cartelle che non è stato possibile leggere completamente: {0}"
+  "Folders that could not be fully read: {0}": "Cartelle che non è stato possibile leggere completamente: {0}",
+  "Folders this disc does not list in its normal view: {0}": "Cartelle che questo disco non elenca nella vista normale: {0}"
 }

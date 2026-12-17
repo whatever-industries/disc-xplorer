@@ -2085,3 +2085,22 @@ th.col-save { text-align: left; white-space: nowrap; padding-left: 12px; }
 .audio-cd-track-tags :is(th, td) { padding: 4px; text-align: start; }
 .audio-cd-track-tags :is(th, td):first-child { width: 54px; }
 .audio-cd-track-tags tbody tr + tr { border-top: 1px solid var(--border); }
+
+.unlisted-folders {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  max-height: 72px;
+  margin-top: 4px;
+  overflow-y: auto;
+}
+
+.unlisted-folders button {
+  padding: 0;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}

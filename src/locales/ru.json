@@ -670,5 +670,6 @@
   "Choose destination for audio": "Выберите папку для аудио",
   "Export Album as FLAC + CUE": "Экспортировать альбом в FLAC + CUE",
   "This folder is damaged. Only the part that could be read is shown.": "Эта папка повреждена. Показана только та часть, которую удалось прочитать.",
-  "Folders that could not be fully read: {0}": "Папки, которые не удалось прочитать полностью: {0}"
+  "Folders that could not be fully read: {0}": "Папки, которые не удалось прочитать полностью: {0}",
+  "Folders this disc does not list in its normal view: {0}": "Папки, которые этот диск не показывает в обычном виде: {0}"
 }

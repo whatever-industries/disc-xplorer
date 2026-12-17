@@ -670,5 +670,6 @@
   "Choose destination for audio": "اختر وجهة حفظ الصوت",
   "Export Album as FLAC + CUE": "تصدير الألبوم بصيغة FLAC + CUE",
   "This folder is damaged. Only the part that could be read is shown.": "هذا المجلد تالف. يُعرض فقط الجزء الذي أمكنت قراءته.",
-  "Folders that could not be fully read: {0}": "المجلدات التي تعذّرت قراءتها بالكامل: {0}"
+  "Folders that could not be fully read: {0}": "المجلدات التي تعذّرت قراءتها بالكامل: {0}",
+  "Folders this disc does not list in its normal view: {0}": "المجلدات التي لا يدرجها هذا القرص في عرضه العادي: {0}"
 }

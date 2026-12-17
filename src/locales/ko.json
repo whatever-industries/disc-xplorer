@@ -670,5 +670,6 @@
   "Choose destination for audio": "오디오 저장 위치 선택",
   "Export Album as FLAC + CUE": "앨범을 FLAC + CUE로 내보내기",
   "This folder is damaged. Only the part that could be read is shown.": "이 폴더가 손상되었습니다. 읽을 수 있는 부분만 표시됩니다.",
-  "Folders that could not be fully read: {0}": "완전히 읽을 수 없는 폴더: {0}"
+  "Folders that could not be fully read: {0}": "완전히 읽을 수 없는 폴더: {0}",
+  "Folders this disc does not list in its normal view: {0}": "이 디스크의 일반 보기에 나열되지 않는 폴더: {0}"
 }

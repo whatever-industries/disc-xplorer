@@ -7,6 +7,7 @@ extern crate time;
 extern crate bitflags;
 extern crate nom;
 
+use std::collections::HashSet;
 use std::result;
 
 pub use directory_entry::{
@@ -39,6 +40,60 @@ pub enum NameSpace {
 
 // Discs carry a handful; a damaged set can lack its terminator.
 const MAX_DESCRIPTORS: u64 = 128;
+
+/// Room for all 65,535 folders a path table can number, at the longest names.
+pub const MAX_PATH_TABLE_SECTORS: u64 = 8448;
+
+/// The full path and extent of every folder in a Type-L path table, root first,
+/// and whether the table is damaged.
+pub fn parse_path_table(data: &[u8], root: u32) -> (Vec<(String, u32)>, bool) {
+    // Path table records are 1-indexed; index 1 is the root.
+    let mut names: Vec<String> = vec![String::new(), "/".to_string()];
+    let mut parents: Vec<u16> = vec![0, 1];
+    let mut extents: Vec<u32> = vec![0, root];
+
+    let mut p = 0;
+    let mut first = true;
+    while p + 8 <= data.len() {
+        let len_di = data[p] as usize;
+        if len_di == 0 { break; }
+        let extent = u32::from_le_bytes([data[p + 2], data[p + 3], data[p + 4], data[p + 5]]);
+        let parent = u16::from_le_bytes([data[p + 6], data[p + 7]]);
+        let name_start = p + 8;
+        if name_start + len_di > data.len() { break; }
+        if first {
+            // Record 1 is the root, already seeded above.
+            first = false;
+        } else {
+            let raw = &data[name_start..name_start + len_di];
+            names.push(String::from_utf8_lossy(raw).into_owned());
+            parents.push(parent);
+            extents.push(extent);
+        }
+        p = name_start + len_di + (len_di & 1);
+    }
+
+    // Resolve each directory's full path by walking parent links.
+    let mut out = Vec::new();
+    let mut damaged = false;
+    for idx in 1..names.len() {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut cur = idx;
+        while cur > 1 {
+            parts.push(&names[cur]);
+            cur = parents[cur] as usize;
+            // Damaged parents can form a loop, or name a folder that isn't there.
+            if cur == 0 || cur >= names.len() || parts.len() > 128 {
+                damaged = true;
+                break;
+            }
+        }
+        parts.reverse();
+        let full = if parts.is_empty() { "/".to_string() } else { format!("/{}", parts.join("/")) };
+        out.push((full, extents[idx]));
+    }
+    (out, damaged)
+}
 
 pub struct ISO9660<T: ISO9660Reader> {
     _file: FileRef<T>,
@@ -171,8 +226,83 @@ impl<T: ISO9660Reader> ISO9660<T> {
 
     /// Resolve `path` against the requested name space. Falls back to the primary
     /// tree when the requested name space is not present on the volume.
+    ///
+    /// A folder no directory lists, such as one hidden on purpose or one whose
+    /// parent is damaged, still opens if the path table names it.
     pub fn open_view(&self, path: &str, ns: NameSpace) -> Result<Option<DirectoryEntry<T>>> {
-        let start = self.root_dir(ns);
+        let found = Self::walk(self.root_dir(ns), path);
+        if ns != NameSpace::Iso || matches!(found, Ok(Some(_))) {
+            return found;
+        }
+        let path: String = path.split('/').filter(|s| !s.is_empty()).flat_map(|s| ["/", s]).collect();
+        // The deepest folder first: what it lacks, its parents lack too.
+        for (dir, lba) in self.path_table().into_iter().skip(1).rev() {
+            let Some(rest) = path.get(dir.len()..) else { continue };
+            if !path[..dir.len()].eq_ignore_ascii_case(&dir) || !(rest.is_empty() || rest.starts_with('/')) {
+                continue;
+            }
+            if let Some(entry) = self.directory_at(lba).and_then(|d| Self::walk(&d, rest).ok().flatten()) {
+                return Ok(Some(entry));
+            }
+        }
+        found
+    }
+
+    /// Folders the path table names that can't be reached from the root, as
+    /// full paths. Folders inside one of them are not repeated.
+    pub fn unlisted_directories(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.mark_reachable(self.root.clone(), &mut seen);
+        let mut unlisted = Vec::new();
+        for (path, lba) in self.path_table().into_iter().skip(1) {
+            if seen.contains(&lba) { continue; }
+            if let Some(dir) = self.directory_at(lba) {
+                self.mark_reachable(dir, &mut seen);
+                unlisted.push(path);
+            }
+        }
+        unlisted
+    }
+
+    fn mark_reachable(&self, from: ISODirectory<T>, seen: &mut HashSet<u32>) {
+        seen.insert(from.header.extent_loc);
+        let mut stack = vec![from];
+        while let Some(dir) = stack.pop() {
+            for entry in dir.contents().flatten() {
+                if let DirectoryEntry::Directory(child) = entry {
+                    if seen.insert(child.header.extent_loc) { stack.push(child); }
+                }
+            }
+        }
+    }
+
+    // The path table, root first. High Sierra lays its records out differently.
+    fn path_table(&self) -> Vec<(String, u32)> {
+        let VolumeDescriptor::Primary { path_table_size, path_table_loc, high_sierra: false, .. } = self.primary else {
+            return Vec::new();
+        };
+        let mut data = Vec::new();
+        let mut block = [0; 2048];
+        for i in 0..(path_table_size as u64).div_ceil(2048).min(MAX_PATH_TABLE_SECTORS) {
+            if !matches!(self._file.read_at(&mut block, path_table_loc as u64 + i), Ok(2048)) { break; }
+            data.extend_from_slice(&block);
+        }
+        data.truncate(path_table_size as usize);
+        parse_path_table(&data, self.root.header.extent_loc).0
+    }
+
+    // The folder stored at `lba`, if its first record says it is one.
+    fn directory_at(&self, lba: u32) -> Option<ISODirectory<T>> {
+        let mut probe = self.root.clone();
+        probe.header.extent_loc = lba;
+        probe.header.extent_length = 2048;
+        match probe.read_entry_at(&mut [0; 2048], &mut None, 0) {
+            Ok((DirectoryEntry::Directory(dir), _)) if dir.identifier == "." && dir.header.extent_loc == lba => Some(dir),
+            _ => None,
+        }
+    }
+
+    fn walk(start: &ISODirectory<T>, path: &str) -> Result<Option<DirectoryEntry<T>>> {
         // TODO: avoid clone()
         let mut entry = DirectoryEntry::Directory(start.clone());
         for segment in path.split('/').filter(|x| !x.is_empty()) {

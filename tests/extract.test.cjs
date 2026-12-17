@@ -5,7 +5,7 @@ const { test } = require('node:test');
 const root = require('node:path').resolve(__dirname, '..');
 const ts = require(root + '/node_modules/typescript');
 const source = ts.createSourceFile('App.tsx', fs.readFileSync(root + '/src/App.tsx', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const wanted = new Set(['hostName', 'addReport', 'finishExtraction', 'abortExtraction', 'runExtraction', 'runSelected', 'dumpContents']);
+const wanted = new Set(['hostName', 'addReport', 'finishExtraction', 'abortExtraction', 'runExtraction', 'runSelected', 'entryTarget', 'saveEntry', 'dumpContents']);
 const parts = [];
 (function visit(node) {
   if (ts.isFunctionDeclaration(node) && wanted.has(node.name?.text)) parts.push(node.getText(source));
@@ -18,7 +18,7 @@ const js = ts.transpileModule(parts.join('\n'), { compilerOptions: { target: ts.
 function harness(reply, overrides = {}) {
   const calls = [], state = {};
   const c = {
-    imagePath: '/image.iso', imageName: 'image.iso', currentPath: '/', sidebarPath: '', activeFilesystem: 'ISO 9660',
+    imagePath: '/image.iso', defaultDownloadPath: '/out', imageName: 'image.iso', currentPath: '/', sidebarPath: '', activeFilesystem: 'ISO 9660',
     discFilesystems: [], cueTracks: [], tree: [], volumeLabel: null, physicalDiscActive: false, audioCd: {},
     audioFormat: 'wav', gapMode: 'previous', extractCancelRef: { current: false }, forkModeRef: { current: 'off' }, tr: s => s,
     open: async () => '/out', countXaIn: async () => 0, withXaChoice: (_, run) => { c.done = run(0); },
@@ -82,4 +82,16 @@ test('a selection continues past a bad file but stops when the destination fails
   await full.c.runSelected(items, '/out', 0);
   assert.equal(full.calls.length, 1);
   assert.match(full.state.Error, /No space left/);
+});
+
+test('a folder saved from the Path Table comes from the ISO 9660 view', async () => {
+  const items = ['/A/DATA', '/B/DATA'].map(name => ({ name, is_dir: true }));
+  const h = harness(() => failed(), { activeFilesystem: 'Path Table' });
+  await h.c.saveEntry(items[0]);
+  await h.c.runSelected(items, '/out', 0);
+  assert.deepEqual(h.calls.map(x => [x.args.dirPath, x.args.filesystem, x.args.destPath]), [
+    ['/A/DATA', 'ISO 9660', '/out/DATA'],
+    ['/A/DATA', 'ISO 9660', '/out/_A_DATA'],
+    ['/B/DATA', 'ISO 9660', '/out/_B_DATA'],
+  ]);
 });

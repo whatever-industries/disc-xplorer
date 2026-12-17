@@ -835,6 +835,8 @@ function App() {
   const audioRequest = useRef(0);
   // Why part of the folder on screen is missing, when the disc is damaged.
   const [folderDamage, setFolderDamage] = useState<string | null>(null);
+  // Folders the disc's path table names but none of its folders list.
+  const [unlistedFolders, setUnlistedFolders] = useState<string[]>([]);
   // Starting guesses only — measureColumns below replaces them with the real
   // width of the widest value each column can hold, in whatever font the platform
   // actually resolved. Hardcoded pixel widths cannot be right on macOS, Windows
@@ -1128,6 +1130,17 @@ function App() {
       })
       .catch((err) => console.warn("Could not read app version:", err));
   }, []);
+
+  const hasIso = discFilesystems.includes("ISO 9660");
+  useEffect(() => {
+    setUnlistedFolders([]);
+    if (!imagePath || !hasIso || physicalDiscActive) return;
+    let stale = false;
+    invoke<string[]>("unlisted_folders", { imagePath })
+      .then((found) => { if (!stale) setUnlistedFolders(found); })
+      .catch((err) => console.warn("Could not check for unlisted folders:", err));
+    return () => { stale = true; };
+  }, [imagePath, hasIso, physicalDiscActive]);
 
   // CD-TEXT for the loaded disc. Most discs carry none, so an empty result is
   // the norm and simply leaves tracks named "Track NN".
@@ -2349,9 +2362,9 @@ function App() {
     // CD-XA files across all of it and ask once for the batch rather than per item.
     let xaCount = 0;
     for (const entry of items) {
-      const entryPath = currentPath === "/" ? `/${entry.name}` : `${currentPath}/${entry.name}`;
+      const { path: entryPath, filesystem } = entryTarget(entry);
       xaCount += entry.is_dir
-        ? await countXaIn(entryPath, activeFilesystem || null)
+        ? await countXaIn(entryPath, filesystem)
         : (entry.is_xa ? 1 : 0);
     }
     withXaChoice(xaCount, (xaMode) => runSelected(items, base, xaMode));
@@ -2369,8 +2382,8 @@ function App() {
     try {
       for (const entry of items) {
         if (extractCancelRef.current) break;
-        const entryPath = currentPath === "/" ? `/${entry.name}` : `${currentPath}/${entry.name}`;
-        const args = { imagePath, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode };
+        const { path: entryPath, filesystem } = entryTarget(entry);
+        const args = { imagePath, filesystem, appleDouble: forkModeRef.current === "appledouble", xaMode };
         if (entry.is_dir) {
           addReport(report, await invoke<ExtractReport | null>("save_directory", { ...args, dirPath: entryPath, destPath: `${base}/${hostName(entry.name)}` }));
         } else {
@@ -3341,11 +3354,18 @@ function App() {
 
   // The row's download button: same as the context menu's first item, but asks when the
   // target holds CD-XA files rather than assuming a mode.
+  // Where an entry of the current listing lives. The Path Table lists full paths
+  // into the ISO 9660 view.
+  function entryTarget(entry: DiscEntry): { path: string; filesystem: string | null } {
+    if (activeFilesystem === "Path Table") return { path: entry.name, filesystem: "ISO 9660" };
+    return { path: currentPath === "/" ? `/${entry.name}` : `${currentPath}/${entry.name}`, filesystem: activeFilesystem || null };
+  }
+
   async function saveEntryAsking(entry: DiscEntry) {
     if (!imagePath) return;
-    const entryPath = currentPath === "/" ? `/${entry.name}` : `${currentPath}/${entry.name}`;
+    const { path: entryPath, filesystem } = entryTarget(entry);
     const count = entry.is_dir
-      ? await countXaIn(entryPath, activeFilesystem || null)
+      ? await countXaIn(entryPath, filesystem)
       : (entry.is_xa ? 1 : 0);
     withXaChoice(count, (mode) => saveEntry(entry, mode));
   }
@@ -3353,18 +3373,19 @@ function App() {
   // xaMode: 0 = file content, 1 = keep subheader (2336), 2 = raw sectors (2352).
   async function saveEntry(entry: DiscEntry, xaMode = 0) {
     if (!imagePath) return;
-    const entryPath = currentPath === "/" ? `/${entry.name}` : `${currentPath}/${entry.name}`;
+    const { path: entryPath, filesystem } = entryTarget(entry);
+    const name = hostName(entryPath.split("/").pop() || imageName);
 
     if (entry.is_dir) {
       const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", entry.name) }) as string | null;
       if (!base) return;
-      await runExtraction("save_directory", { imagePath, dirPath: entryPath, destPath: `${base}/${hostName(entry.name)}`, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true);
+      await runExtraction("save_directory", { imagePath, dirPath: entryPath, destPath: `${base}/${name}`, filesystem, appleDouble: forkModeRef.current === "appledouble", xaMode }, true);
     } else {
       const destPath = defaultDownloadPath
-        ? `${defaultDownloadPath}/${hostName(entry.name)}`
+        ? `${defaultDownloadPath}/${name}`
         : await save({ defaultPath: entry.name });
       if (!destPath) return;
-      const ok = await runExtraction("save_file", { imagePath, filePath: entryPath, destPath, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, false);
+      const ok = await runExtraction("save_file", { imagePath, filePath: entryPath, destPath, filesystem, appleDouble: forkModeRef.current === "appledouble", xaMode }, false);
       // The record on the disc holds zero bytes — tell the user the empty
       // result is by design, not a failed download.
       if (ok && !entry.is_dir && entry.size_bytes === 0 && !skipEmptyFileNotice) setEmptyFileNotice(entry.name);
@@ -4844,6 +4865,15 @@ underlying format specifications.`}</pre>
           {warn && <div className="warn">{localizeMessage(warn)}</div>}
           {folderDamage && viewMode === "filesystem" &&
             <div className="warn" title={folderDamage}>{tr("This folder is damaged. Only the part that could be read is shown.")}</div>}
+          {unlistedFolders.length > 0 && viewMode === "filesystem" && currentPath === "/" &&
+            <div className="warn">
+              {tr("Folders this disc does not list in its normal view: {0}", unlistedFolders.length)}
+              <div className="unlisted-folders">
+                {unlistedFolders.map((path) => (
+                  <button key={path} onClick={() => imagePath && loadDirectory(imagePath, path, "ISO 9660", "ISO 9660")}>{path}</button>
+                ))}
+              </div>
+            </div>}
           {error && <div className="error">{localizeMessage(error)}</div>}
 
           {showLaunch && <LaunchScreen
@@ -4941,9 +4971,10 @@ underlying format specifications.`}</pre>
                         ])}
                         onDoubleClick={() => {
                           if (!imagePath) return;
-                          const entryPath = currentPath === "/" ? `/${entry.name}` : `${currentPath}/${entry.name}`;
+                          const { path: entryPath, filesystem } = entryTarget(entry);
                           if (entry.is_dir) {
-                            loadDirectory(imagePath, entryPath);
+                            if (filesystem === activeFilesystem || !activeFilesystem) loadDirectory(imagePath, entryPath);
+                            else loadDirectory(imagePath, entryPath, "ISO 9660", "ISO 9660");
                           } else if (isNestedImage(entry.name)) {
                             setStatusText(`Extracting ${entry.name}…`);
                             invoke<string>("extract_nested_image", { imagePath, filePath: entryPath, filesystem: activeFilesystem || null })

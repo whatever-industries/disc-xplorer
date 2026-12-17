@@ -670,5 +670,6 @@
   "Choose destination for audio": "音声の保存先を選択",
   "Export Album as FLAC + CUE": "アルバムを FLAC + CUE で書き出す",
   "This folder is damaged. Only the part that could be read is shown.": "このフォルダーは破損しています。読み取れた部分のみ表示しています。",
-  "Folders that could not be fully read: {0}": "完全に読み取れなかったフォルダー: {0}"
+  "Folders that could not be fully read: {0}": "完全に読み取れなかったフォルダー: {0}",
+  "Folders this disc does not list in its normal view: {0}": "このディスクの通常の表示に含まれないフォルダー: {0}"
 }

@@ -7264,9 +7264,6 @@ fn el_torito_extract_dir(track: &DataTrack, dest_dir: &str, job: &mut ExtractJob
     Ok(())
 }
 
-// Room for all 65,535 folders a path table can number, at the longest names.
-const MAX_PATH_TABLE_SECTORS: u64 = 8448;
-
 // Reconstruct directory full paths from the ISO 9660 Type-L Path Table. Returns
 // (full_path, extent_lba) for every directory, root first.
 fn parse_path_table(f: &mut File, track: &DataTrack) -> Result<Vec<(String, u32)>, String> {
@@ -7277,7 +7274,7 @@ fn parse_path_table(f: &mut File, track: &DataTrack) -> Result<Vec<(String, u32)
 
     let n_sectors = pt_size.div_ceil(2048) as u64;
     let mut data = Vec::new();
-    for i in 0..n_sectors.min(MAX_PATH_TABLE_SECTORS) {
+    for i in 0..n_sectors.min(iso9660::MAX_PATH_TABLE_SECTORS) {
         match read_track_logical(f, track, pt_lba as u64 + i) {
             Some(s) => data.extend_from_slice(&s),
             None if i == 0 => return Err("Cannot read path table".into()),
@@ -7287,51 +7284,9 @@ fn parse_path_table(f: &mut File, track: &DataTrack) -> Result<Vec<(String, u32)
     if data.len() < pt_size { listing::damaged("The path table is cut short"); }
     data.truncate(pt_size);
 
-    // Path table records are 1-indexed; index 1 is the root.
-    let mut names: Vec<String> = vec![String::new(), "/".to_string()];
-    let mut parents: Vec<u16> = vec![0, 1];
-    let mut extents: Vec<u32> = vec![0, read_u32_le(&pvd, 158)];
-
-    let mut p = 0;
-    let mut first = true;
-    while p + 8 <= data.len() {
-        let len_di = data[p] as usize;
-        if len_di == 0 { break; }
-        let extent = read_u32_le(&data, p + 2);
-        let parent = u16::from_le_bytes([data[p + 6], data[p + 7]]);
-        let name_start = p + 8;
-        if name_start + len_di > data.len() { break; }
-        if first {
-            // Record 1 is the root, already seeded above.
-            first = false;
-        } else {
-            let raw = &data[name_start..name_start + len_di];
-            names.push(String::from_utf8_lossy(raw).into_owned());
-            parents.push(parent);
-            extents.push(extent);
-        }
-        p = name_start + len_di + (len_di & 1);
-    }
-
-    // Resolve each directory's full path by walking parent links.
-    let mut out = Vec::new();
-    for idx in 1..names.len() {
-        let mut parts: Vec<&str> = Vec::new();
-        let mut cur = idx;
-        while cur > 1 {
-            parts.push(&names[cur]);
-            cur = parents[cur] as usize;
-            // Damaged parents can form a loop, or name a folder that isn't there.
-            if cur == 0 || cur >= names.len() || parts.len() > 128 {
-                listing::damaged("The path table is damaged");
-                break;
-            }
-        }
-        parts.reverse();
-        let full = if parts.is_empty() { "/".to_string() } else { format!("/{}", parts.join("/")) };
-        out.push((full, extents[idx]));
-    }
-    Ok(out)
+    let (dirs, damaged) = iso9660::parse_path_table(&data, read_u32_le(&pvd, 158));
+    if damaged { listing::damaged("The path table is damaged"); }
+    Ok(dirs)
 }
 
 fn path_table_list(track: &DataTrack, dir_path: &str) -> Result<Vec<DiscEntry>, String> {
@@ -7370,6 +7325,14 @@ macro_rules! with_fs {
             $body
         }
     }};
+}
+
+/// Folders on an ISO 9660 disc that its path table names but no folder lists.
+/// They open by path in the ISO 9660 view.
+#[tauri::command(async)]
+fn unlisted_folders(image_path: String) -> Vec<String> {
+    let find = || -> Result<Vec<String>, String> { with_fs!(image_path, fs, Ok(fs.unlisted_directories())) };
+    find().unwrap_or_default()
 }
 
 // Dispatch WBFS to GcmFs, transparently decrypting Wii partitions when needed.
@@ -10683,7 +10646,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_folder, save_file, save_directory,
             entry_tools::sector_location, entry_tools::calculate_file_hashes, entry_tools::cancel_file_hashes,
-            get_cue_tracks, get_gdi_tracks, save_audio_track, save_tagged_audio_track, disc_cdtext, list_optical_drives,
+            get_cue_tracks, get_gdi_tracks, save_audio_track, save_tagged_audio_track, disc_cdtext, unlisted_folders, list_optical_drives,
             audio_export::save_browse_audio_tracks, audio_export::save_flac_album,
             ctdb::verify_audio_rip, ctdb::cancel_audio_verification, ctdb::save_audio_verification_report,
             audio_metadata::lookup_audio_releases, audio_metadata::fetch_album_cover,
