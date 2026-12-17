@@ -38,7 +38,7 @@ jobs:
           DIGEST=$(node -p "require('./.redumper/upstream.json').assets['windows-x64'].sha256")
           curl -fsSL "https://github.com/superg/redumper/releases/download/$TAG/$ASSET" -o redumper.zip
           echo "$DIGEST  redumper.zip" | sha256sum -c -
-          unzip redumper.zip -d redumper-extracted
+          python3 -m zipfile -e redumper.zip redumper-extracted
           mkdir -p src-tauri/binaries
           BIN=$(find redumper-extracted -name redumper.exe | head -1)
           test -n "$BIN"

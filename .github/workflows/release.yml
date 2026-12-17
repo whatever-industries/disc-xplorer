@@ -128,7 +128,8 @@ jobs:
           if digest.hexdigest() != expected:
               raise SystemExit('Redumper archive checksum mismatch')
           PYVERIFY
-          unzip -o redumper.zip -d redumper-extracted/
+          # Not unzip: the Windows runner images no longer have it.
+          python3 -m zipfile -e redumper.zip redumper-extracted/
           mkdir -p src-tauri/binaries
           case "${{ matrix.target }}" in
             *windows*)
