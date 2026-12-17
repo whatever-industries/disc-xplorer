@@ -70,29 +70,53 @@ test('an unrelated lockfile refresh does not create a release', async t => {
   assert.equal(JSON.parse(read('package.json')).version, '2.1.6');
 });
 
-test('redumper and encoder updates use one app version and release', async t => {
-  const { root, read, update, latest } = await checkout(t);
+test('a redumper update ships alone so an encoder cannot hold it back', async t => {
+  const { root, read, latest } = await checkout(t);
   const { prepareUpdate } = await script;
-  const result = prepareUpdate(root, repository, latest('b774'), update({ 'mp3lame-encoder': '0.3.1', 'libflac-sys': '0.3.5' }));
-  assert.deepEqual(result, { changed: true, release: true, tag: 'v2.1.7', redumper: true, flac: true, mp3: true });
+  const result = prepareUpdate(root, repository, latest('b774'), () => assert.fail('encoders updated alongside redumper'));
+  assert.deepEqual(result, { changed: true, release: true, tag: 'v2.1.7', redumper: true, flac: false, mp3: false });
   assert.equal(JSON.parse(read('.redumper/upstream.json')).tag, 'b774');
-  assert.match(read('RELEASE_NOTES.md'), /^- Updated the bundled redumper.*\n- Updated the built-in FLAC and MP3 encoders\./);
+  assert.equal(read('src-tauri/Cargo.lock'), readLock({ ...pinned, 'tauri-app': '2.1.7' }));
+  assert.match(read('RELEASE_NOTES.md'), /^Updated the bundled redumper/);
 });
 
-test('a failed encoder check preserves the pinned encoders and still prepares a ready redumper update', async t => {
+test('FLAC and MP3 encoder updates share one app version and release', async t => {
   const { root, read, update, latest } = await checkout(t);
   const { prepareUpdate } = await script;
-  const offline = () => {
+  const result = prepareUpdate(root, repository, latest('b773'), update({ 'mp3lame-encoder': '0.3.1', 'libflac-sys': '0.3.5' }));
+  assert.deepEqual(result, { changed: true, release: true, tag: 'v2.1.7', redumper: false, flac: true, mp3: true });
+  assert.match(read('RELEASE_NOTES.md'), /^Updated the built-in FLAC and MP3 encoders\./);
+});
+
+test('an encoder version known not to build is skipped while the other library and later versions still update', async t => {
+  const { prepareUpdate } = await script;
+  // Like Cargo, changes only the packages it is asked to update.
+  const registry = (checkout, versions) => (_, crates) => checkout.update(
+    Object.fromEntries(Object.entries(versions).filter(([name]) => crates.includes(name))))();
+
+  const bad = await checkout(t);
+  let result = prepareUpdate(bad.root, repository, bad.latest('b773'), registry(bad, { 'mp3lame-sys': '0.2.1', 'mp3lame-encoder': '0.3.1' }));
+  assert.equal(result.release, false);
+  assert.equal(bad.read('src-tauri/Cargo.lock'), readLock(pinned));
+
+  const mixed = await checkout(t);
+  result = prepareUpdate(mixed.root, repository, mixed.latest('b773'), registry(mixed, { 'mp3lame-sys': '0.2.1', 'libflac-sys': '0.3.5' }));
+  assert.deepEqual([result.release, result.flac, result.mp3], [true, true, false]);
+  assert.match(mixed.read('src-tauri/Cargo.lock'), /name = "mp3lame-sys"\nversion = "0.2.0"/);
+
+  const fixed = await checkout(t);
+  result = prepareUpdate(fixed.root, repository, fixed.latest('b773'), registry(fixed, { 'mp3lame-sys': '0.2.2' }));
+  assert.deepEqual([result.release, result.mp3], [true, true]);
+});
+
+test('a failed encoder check restores the pinned encoders', async t => {
+  const { root, read, update, latest } = await checkout(t);
+  const { prepareUpdate } = await script;
+  assert.throws(() => prepareUpdate(root, repository, latest('b773'), () => {
     update({ 'libflac-sys': '0.3.5' })();
     throw new Error('Cargo registry unavailable');
-  };
-  assert.throws(() => prepareUpdate(root, repository, latest('b773'), offline), /registry unavailable/);
+  }), /registry unavailable/);
   assert.equal(read('src-tauri/Cargo.lock'), readLock(pinned));
-
-  const result = prepareUpdate(root, repository, latest('b774'), offline);
-  assert.deepEqual(result, { changed: true, release: true, tag: 'v2.1.7', redumper: true, flac: false, mp3: false });
-  assert.equal(read('src-tauri/Cargo.lock'), readLock({ ...pinned, 'tauri-app': '2.1.7' }));
-  assert.equal(JSON.parse(read('.redumper/upstream.json')).tag, 'b774');
 });
 
 test('a missing or draft automatic release retries the verified version before looking for updates', async t => {

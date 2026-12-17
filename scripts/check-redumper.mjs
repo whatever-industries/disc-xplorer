@@ -7,6 +7,13 @@ import { fileURLToPath } from "node:url";
 import { manifestFor, nextPatch, setVersion } from "./release-metadata.mjs";
 
 const encoderCrates = ["flac-bound", "libflac-sys", "mp3lame-encoder", "mp3lame-sys"];
+// Encoder versions that cannot ship. Their library stays at the pinned version
+// until a newer one appears, which is then tried as usual.
+const heldEncoders = {
+  // LAME's new CPU check needs ___cpu_model from clang's runtime, which Rust
+  // does not link, so every Intel macOS build fails.
+  "mp3lame-sys": ["0.2.1"],
+};
 const lockFile = "src-tauri/Cargo.lock";
 
 export function encoderVersions(lock) {
@@ -70,11 +77,30 @@ function getRedumper(current, api) {
   }
 }
 
-function updateEncoders(root) {
-  execFileSync("cargo", ["update", ...encoderCrates.flatMap(name => ["--package", name])], {
+function updateEncoders(root, crates) {
+  execFileSync("cargo", ["update", ...crates.flatMap(name => ["--package", name])], {
     cwd: path.join(root, "src-tauri"),
     stdio: "inherit",
   });
+}
+
+function updateLock(root, lockPath, oldLock, update) {
+  const library = name => name.includes("flac") ? "flac" : "lame";
+  try {
+    update(root, encoderCrates);
+    const versions = encoderVersions(fs.readFileSync(lockPath, "utf8"));
+    const held = encoderCrates.filter(name => heldEncoders[name]?.includes(versions.get(name)));
+    if (held.length) {
+      console.warn(`Skipping ${held.map(name => `${name} ${versions.get(name)}`).join(", ")}: known not to build.`);
+      fs.writeFileSync(lockPath, oldLock);
+      const skip = new Set(held.map(library));
+      const others = encoderCrates.filter(name => !skip.has(library(name)));
+      if (others.length) update(root, others);
+    }
+  } catch (error) {
+    fs.writeFileSync(lockPath, oldLock);
+    throw error;
+  }
 }
 
 export function prepareUpdate(root, repository, api = github, update = updateEncoders) {
@@ -90,13 +116,9 @@ export function prepareUpdate(root, repository, api = github, update = updateEnc
   const manifest = getRedumper(current, api);
   const lockPath = path.join(root, lockFile);
   const oldLock = fs.readFileSync(lockPath, "utf8");
-  try {
-    update(root);
-  } catch (error) {
-    fs.writeFileSync(lockPath, oldLock);
-    if (!manifest) throw error;
-    console.warn(`Could not check for encoder updates. Preparing Redumper ${manifest.tag} with the pinned encoders.`);
-  }
+  // A new redumper ships on its own, so an encoder that does not build can
+  // never hold it back. Encoder updates wait for a run without one.
+  if (!manifest) updateLock(root, lockPath, oldLock, update);
   const newLock = fs.readFileSync(lockPath, "utf8");
   const changed = encoderChanges(oldLock, newLock);
   if (!changed.length && newLock !== oldLock) fs.writeFileSync(lockPath, oldLock);
