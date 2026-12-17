@@ -670,8 +670,8 @@ impl UdfFs {
                     name,
                     is_dir,
                     lba: icb_lbn_entry,
-                    size: if is_dir { 0 } else { size_bytes as u32 },
-                    size_bytes: size_bytes as u32,
+                    size: if is_dir { 0 } else { size_bytes },
+                    size_bytes,
                     modified,
                 });
             }
@@ -925,6 +925,15 @@ mod tests {
     }
 
     #[test]
+    fn files_over_four_gibibytes_list_their_real_size() {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let iso = temp.0.join("large.iso");
+        write_image(&iso, false, 4_620_158_976, &[descriptor(0, BLOCK_SIZE as u32, FIRST_DATA)], &[]);
+        let mut fs = UdfFs::new(File::open(&iso).unwrap(), 0, 0).unwrap();
+        assert_eq!(fs.list_directory("/").unwrap()[0].size_bytes, 4_620_158_976);
+    }
+
+    #[test]
     fn incomplete_or_cyclic_udf_chain_does_not_replace_output() {
         let temp = TempDir::create(&std::env::temp_dir()).unwrap();
         let iso = temp.0.join("incomplete.iso");
@@ -1050,7 +1059,6 @@ mod tests {
     #[ignore = "requires the Rainbow Six 3 (Europe) ISO via DX_IMG and scratch directory via DX_SCRATCH"]
     fn udf_bridge_real_disc() {
         use sha2::{Digest, Sha256};
-        use std::sync::{atomic::AtomicBool, Arc};
 
         // Reference lengths and SHA-256 from 7-Zip's independent ISO 9660 view.
         let files = [
@@ -1075,7 +1083,7 @@ mod tests {
 
         let fs = UdfFs::new(File::open(image).unwrap(), 0, 0).unwrap();
         let tree = output.0.join("tree");
-        crate::extract_dir_tree(fs, &Arc::new(AtomicBool::new(false)), "/", &tree.to_string_lossy()).unwrap();
+        crate::extract_dir_tree(fs, &mut Default::default(), "/", &tree.to_string_lossy()).unwrap();
         for (name, size, sha256) in files {
             verify(&tree.join(name), size, sha256);
         }
@@ -1085,7 +1093,6 @@ mod tests {
     #[ignore = "requires The Operative: No One Lives Forever (Europe) PS2 ISO via DX_IMG and scratch directory via DX_SCRATCH"]
     fn udf_bridge_real_disc_type3_overflow() {
         use sha2::{Digest, Sha256};
-        use std::sync::{atomic::AtomicBool, Arc};
 
         // 3.66 GiB, so the overflowed length reads as a type-3 extent. Reference
         // SHA-256 from 7-Zip's ISO 9660 view and from a direct read of the extent.
@@ -1109,7 +1116,7 @@ mod tests {
 
         let fs = UdfFs::new(File::open(image).unwrap(), 0, 0).unwrap();
         let tree = output.0.join("tree");
-        crate::extract_dir_tree(fs, &Arc::new(AtomicBool::new(false)), "/", &tree.to_string_lossy()).unwrap();
+        crate::extract_dir_tree(fs, &mut Default::default(), "/", &tree.to_string_lossy()).unwrap();
         verify(&tree.join(NAME));
     }
 }

@@ -237,6 +237,8 @@
   "File content": "文件内容",
   "Filesystems": "文件系统",
   "Finished": "完成",
+  "Finished with errors": "已完成，但有错误",
+  "Files that could not be extracted: {0}": "无法提取的文件：{0}",
   "Finishing": "整理",
   "First (Home)": "第一（首页）",
   "Folder already exists. Choose another image name or location.": "文件夹已存在。选择其他镜像名称或位置。",

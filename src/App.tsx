@@ -371,6 +371,27 @@ function safeFileName(name: string): string {
   return result.replace(/[. ]+$/, "");
 }
 
+// A name from the disc as one path component, by the same rules the backend
+// applies to the last component of a destination. Anything used as a parent
+// folder has to be cleaned here: a label such as "Vol 1/2" is otherwise two
+// folders, and Windows refuses "Title: Subtitle" outright.
+function hostName(name: string): string {
+  const clean = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "");
+  return /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i.test(clean) ? `_${clean}` : clean;
+}
+
+// What save_directory could not read. Everything else was extracted.
+interface ExtractReport {
+  failed: { path: string; error: string }[];
+  failed_count: number;
+}
+
+function addReport(total: ExtractReport, part: ExtractReport | null) {
+  if (!part) return;
+  total.failed.push(...part.failed);
+  total.failed_count += part.failed_count;
+}
+
 interface AudioEntry {
   track_number: number;
   name: string;
@@ -913,6 +934,7 @@ function App() {
   const [extractRunning, setExtractRunning] = useState(false);
   const [extractCancelling, setExtractCancelling] = useState(false);
   const [extractDone, setExtractDone] = useState(false);
+  const [extractFailures, setExtractFailures] = useState<ExtractReport | null>(null);
   const [extractCancellable, setExtractCancellable] = useState(false);
   // Ripping a CD to FLAC takes long enough that a bare spinner reads as a hang,
   // so the audio pass names the track it is on. Blank for filesystem extraction,
@@ -1998,16 +2020,24 @@ function App() {
     // are none to collide with. Same rule as the single-disc path.
     const audioDir = targets.length > 0 ? `${item.dest_path}/Audio Tracks` : item.dest_path;
 
+    const report: ExtractReport = { failed: [], failed_count: 0 };
+    // Thrown only once the rest of the disc is out, so the batch log and summary
+    // count it as a disc that needs attention.
+    const checkReport = () => {
+      if (report.failed_count === 0) return;
+      const shown = report.failed.slice(0, 20).map(f => `${f.path}: ${f.error}`).join("; ");
+      throw new Error(`Files that could not be extracted: ${report.failed_count} — ${shown}${report.failed_count > 20 ? "; …" : ""}`);
+    };
     for (const t of targets) {
       if (bxCancelRef.current) throw new Error("__cancelled__");
-      await invoke("save_directory", {
+      addReport(report, await invoke<ExtractReport | null>("save_directory", {
         imagePath: item.path,
         dirPath: "/",
         destPath: multi ? `${item.dest_path}/${t.name}` : item.dest_path,
         filesystem: t.pass,
         appleDouble: forkModeRef.current === "appledouble",
         xaMode,
-      });
+      }));
     }
     if (audioFormat === "flac_mp3" && trackNumbers.length > 0) {
       if (bxCancelRef.current) throw new Error("__cancelled__");
@@ -2016,6 +2046,7 @@ function App() {
         cue_path: item.path, directory: audioDir, gap_mode: gapMode, format: audioFormat,
         tracks: trackNumbers.map(number => ({ number, title: titles[String(number)]?.title ?? null })),
       } });
+      checkReport();
       return;
     }
     for (const [i, n] of trackNumbers.entries()) {
@@ -2029,6 +2060,7 @@ function App() {
         gapMode,
       });
     }
+    checkReport();
   }
 
   // Sources are a list now, so both windows can take several folders at once.
@@ -2231,9 +2263,15 @@ function App() {
   // Run an extraction (save_file / save_directory) behind a simple busy window:
   // shows "Extracting…", briefly flashes "Finished", then auto-closes. No
   // progress bar — folder byte/file totals aren't reliable enough to be useful.
-  // Flash "Finished" and dismiss.
-  function finishExtraction() {
+  // Flash "Finished" and dismiss, unless some files failed: that list stays up
+  // until it is closed.
+  function finishExtraction(report?: ExtractReport | null) {
     setExtractStatus("");
+    if (report && report.failed_count > 0) {
+      setExtractFailures(report);
+      setExtractRunning(false);
+      return;
+    }
     setExtractDone(true);
     setExtractRunning(false);
     window.setTimeout(() => setShowExtractModal(false), 900);
@@ -2253,6 +2291,7 @@ function App() {
     cancellable: boolean,
   ): Promise<boolean> {
     setExtractDone(false);
+    setExtractFailures(null);
     setExtractCancelling(false);
     setExtractCancellable(cancellable);
     setExtractStatus("");
@@ -2260,8 +2299,8 @@ function App() {
     setExtractRunning(true);
     extractCancelRef.current = false;
     try {
-      await invoke(command, args);
-      finishExtraction();
+      const result = await invoke(command, args);
+      finishExtraction(command === "save_directory" ? result as ExtractReport | null : null);
       return true;
     } catch (e) {
       abortExtraction(e);
@@ -2297,27 +2336,34 @@ function App() {
 
   async function runSelected(items: DiscEntry[], base: string, xaMode: number) {
     setExtractDone(false);
+    setExtractFailures(null);
     setExtractCancelling(false);
     setExtractCancellable(true);
     setShowExtractModal(true);
     setExtractRunning(true);
     extractCancelRef.current = false;
+    const report: ExtractReport = { failed: [], failed_count: 0 };
     try {
       for (const entry of items) {
         if (extractCancelRef.current) break;
         const entryPath = currentPath === "/" ? `/${entry.name}` : `${currentPath}/${entry.name}`;
         const args = { imagePath, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode };
         if (entry.is_dir) {
-          await invoke("save_directory", { ...args, dirPath: entryPath, destPath: `${base}/${entry.name}` });
+          addReport(report, await invoke<ExtractReport | null>("save_directory", { ...args, dirPath: entryPath, destPath: `${base}/${hostName(entry.name)}` }));
         } else {
-          await invoke("save_file", { ...args, filePath: entryPath, destPath: `${base}/${entry.name}` });
+          try {
+            await invoke("save_file", { ...args, filePath: entryPath, destPath: `${base}/${hostName(entry.name)}` });
+          } catch (e) {
+            // A failing destination would fail every remaining file as well.
+            if (/__cancelled__|^Cannot write output: /.test(String(e))) throw e;
+            addReport(report, { failed: [{ path: entryPath, error: String(e) }], failed_count: 1 });
+          }
         }
       }
       if (extractCancelRef.current) {
         setShowExtractModal(false);
       } else {
-        setExtractDone(true); // flash "Finished"
-        window.setTimeout(() => setShowExtractModal(false), 900);
+        finishExtraction(report);
         setSelected(new Set());
       }
     } catch (e) {
@@ -2948,7 +2994,7 @@ function App() {
     if (!destPath) return;
     // Prefer the disc's own label so extracted files land in a folder named after
     // the disc rather than after whatever the image file happens to be called.
-    const volName = volumeLabel || (tree[0]?.name ?? imageName).replace(/\.[^/.]+$/, "") || "disc";
+    const volName = hostName(volumeLabel ?? "") || hostName((tree[0]?.name ?? imageName).replace(/\.[^/.]+$/, "")) || "disc";
     const discDir = `${destPath}/${volName}`;
 
     // One filesystem keeps the flat layout; several would collide, so each gets
@@ -2959,7 +3005,9 @@ function App() {
 
     const run = async (xaMode: number) => {
       extractCancelRef.current = false;
+      const report: ExtractReport = { failed: [], failed_count: 0 };
       setExtractDone(false);
+      setExtractFailures(null);
       setExtractCancelling(false);
       setExtractCancellable(true);
       setExtractStatus("");
@@ -2970,14 +3018,14 @@ function App() {
         if (extractCancelRef.current) { abortExtraction("__cancelled__"); return; }
         if (multi) setExtractStatus(t.name);
         try {
-          await invoke("save_directory", {
+          addReport(report, await invoke<ExtractReport | null>("save_directory", {
             imagePath,
             dirPath: "/",
             destPath: multi ? `${discDir}/${t.name}` : discDir,
             filesystem: t.pass,
             appleDouble: forkModeRef.current === "appledouble",
             xaMode,
-          });
+          }));
         } catch (e) { abortExtraction(e); return; }
       }
 
@@ -2997,7 +3045,7 @@ function App() {
           }
         } catch (e) { abortExtraction(e); return; }
       }
-      finishExtraction();
+      finishExtraction(report);
     };
 
     withXaChoice(await countXaIn("/", targets[0]?.pass ?? null), run);
@@ -3227,7 +3275,7 @@ function App() {
           const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", node.name) }) as string | null;
           if (!base) return;
           const count = await countXaIn(node.path, activeFilesystem || null);
-          withXaChoice(count, (xaMode) => runExtraction("save_directory", { imagePath, dirPath: node.path, destPath: `${base}/${node.name}`, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true));
+          withXaChoice(count, (xaMode) => runExtraction("save_directory", { imagePath, dirPath: node.path, destPath: `${base}/${hostName(node.name)}`, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true));
         })();
       } }, ...sectorLocationAction(node.path, node.fs || activeFilesystem || null)]);
     } else if (node.nodeType === "filesystem") {
@@ -3236,7 +3284,7 @@ function App() {
           const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", node.name) }) as string | null;
           if (!base) return;
           const count = await countXaIn("/", node.name || null);
-          withXaChoice(count, (xaMode) => runExtraction("save_directory", { imagePath, dirPath: "/", destPath: `${base}/${node.name}`, filesystem: node.name || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true));
+          withXaChoice(count, (xaMode) => runExtraction("save_directory", { imagePath, dirPath: "/", destPath: `${base}/${hostName(node.name)}`, filesystem: node.name || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true));
         })();
       } }, ...sectorLocationAction("/", node.name || null)]);
     }
@@ -3288,10 +3336,10 @@ function App() {
     if (entry.is_dir) {
       const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", entry.name) }) as string | null;
       if (!base) return;
-      await runExtraction("save_directory", { imagePath, dirPath: entryPath, destPath: `${base}/${entry.name}`, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true);
+      await runExtraction("save_directory", { imagePath, dirPath: entryPath, destPath: `${base}/${hostName(entry.name)}`, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true);
     } else {
       const destPath = defaultDownloadPath
-        ? `${defaultDownloadPath}/${entry.name}`
+        ? `${defaultDownloadPath}/${hostName(entry.name)}`
         : await save({ defaultPath: entry.name });
       if (!destPath) return;
       const ok = await runExtraction("save_file", { imagePath, filePath: entryPath, destPath, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, false);
@@ -4485,11 +4533,34 @@ underlying format specifications.`}</pre>
 
       {showExtractModal && (
         <div className="modal-overlay" onClick={() => { if (!extractRunning) setShowExtractModal(false); }}>
-          <div className="modal conv-modal extract-modal" onClick={e => e.stopPropagation()}>
+          <div className={`modal conv-modal extract-modal${extractFailures ? " extract-modal--failed" : ""}`} onClick={e => e.stopPropagation()}>
             <div className="modal-header" style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 10, borderBottom: extractDone ? "none" : undefined }}>
-              <span className="modal-title">{extractDone ? tr("Finished") : tr("Extracting")}</span>
-              {!extractDone && <span className="extract-spinner" />}
+              <span className="modal-title">{extractFailures ? tr("Finished with errors") : extractDone ? tr("Finished") : tr("Extracting")}</span>
+              {!extractDone && !extractFailures && <span className="extract-spinner" />}
             </div>
+            {extractFailures && (
+              <>
+                <div className="modal-body">
+                  <div className="damage-summary">{tr("Files that could not be extracted: {0}", extractFailures.failed_count.toLocaleString())}</div>
+                  <div className="damage-list">
+                    {extractFailures.failed.map((f, i) => (
+                      <div key={i} className="extract-failure">
+                        <span className="damage-file-path">{f.path}</span>
+                        <span className="extract-failure-reason">{localizeMessage(f.error)}</span>
+                      </div>
+                    ))}
+                    {extractFailures.failed_count > extractFailures.failed.length && (
+                      <div className="extract-failure">+ {(extractFailures.failed_count - extractFailures.failed.length).toLocaleString()}</div>
+                    )}
+                  </div>
+                </div>
+                <div className="modal-footer">
+                  <button className="btn-open btn-open-secondary"
+                    onClick={() => navigator.clipboard.writeText(extractFailures.failed.map(f => `${f.path}\t${f.error}`).join("\n"))}>{tr("Copy log")}</button>
+                  <button className="btn-open" onClick={() => setShowExtractModal(false)}>{tr("Close")}</button>
+                </div>
+              </>
+            )}
             {!extractDone && extractStatus && (
               <div className="extract-status">{localizeMessage(extractStatus)}</div>
             )}

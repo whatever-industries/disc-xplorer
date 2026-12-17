@@ -237,6 +237,8 @@
   "File content": "Содержимое файла",
   "Filesystems": "Файловые системы",
   "Finished": "Готово",
+  "Finished with errors": "Завершено с ошибками",
+  "Files that could not be extracted: {0}": "Не удалось извлечь файлов: {0}",
   "Finishing": "Отделка",
   "First (Home)": "Первый (Дом)",
   "Folder already exists. Choose another image name or location.": "Папка уже существует. Выберите другое имя или местоположение изображения.",

@@ -107,7 +107,7 @@ impl PceFs {
         let entries = parse_ipl_as_entries(&ipl);
         let entry = entries.first().ok_or_else(|| "No boot entry in IPL".to_string())?;
         let start_lba = entry.lba as u64;
-        let block_count = entry.size as u64;
+        let block_count = entry.size;
 
         for lba in start_lba..start_lba + block_count {
             let s = read_sector(&mut self.file, self.track_offset, self.user_data_offset, lba)
@@ -159,8 +159,8 @@ fn parse_ipl_as_entries(sector: &[u8]) -> Vec<DiscEntry> {
         name,
         is_dir: false,
         lba: boot_record,
-        size: boot_length,
-        size_bytes: boot_length * 2048,
+        size: boot_length.into(),
+        size_bytes: boot_length as u64 * 2048,
         modified: String::new(),
     }]
 }

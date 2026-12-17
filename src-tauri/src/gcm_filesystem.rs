@@ -27,6 +27,7 @@
 //     bytes 8-11: file: byte size | dir: next entry index after this subtree
 //   String table: immediately follows the last entry; null-terminated names.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -123,12 +124,17 @@ fn parse_fst(buf: &[u8]) -> Vec<FstEntry> {
     entries
 }
 
-fn entry_name<'a>(entries: &[FstEntry], idx: usize, str_table: &'a [u8]) -> &'a str {
-    if idx == 0 { return "/"; }
+// Japanese discs can carry Shift-JIS names. A name that failed to decode used to
+// come back blank, which left the file impossible to extract.
+fn entry_name<'a>(entries: &[FstEntry], idx: usize, str_table: &'a [u8]) -> Cow<'a, str> {
+    if idx == 0 { return "/".into(); }
     let off = entries[idx].name_offset as usize;
-    if off >= str_table.len() { return ""; }
+    if off >= str_table.len() { return "".into(); }
     let end = str_table[off..].iter().position(|&b| b == 0).map(|p| off + p).unwrap_or(str_table.len());
-    std::str::from_utf8(&str_table[off..end]).unwrap_or("")
+    match std::str::from_utf8(&str_table[off..end]) {
+        Ok(name) => name.into(),
+        Err(_) => encoding_rs::SHIFT_JIS.decode(&str_table[off..end]).0,
+    }
 }
 
 // ── Filesystem ────────────────────────────────────────────────────────────────
@@ -243,8 +249,8 @@ impl<F: Read + Seek> GcmFs<F> {
                     deleted: false,
                     name, is_dir: false,
                     lba,
-                    size: e.size,
-                    size_bytes: e.size,
+                    size: e.size.into(),
+                    size_bytes: e.size.into(),
                     modified: String::new(),
                 });
                 k += 1;
@@ -274,42 +280,6 @@ impl<F: Read + Seek> GcmFs<F> {
         };
 
         self.write_file_data(entry.data as u64, entry.size as u64, out)
-    }
-
-    pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str) -> Result<(), String> {
-        let dir_idx = self.resolve_path(dir_path)?;
-        std::fs::create_dir_all(dest_path)
-            .map_err(|e| format!("Cannot create directory: {e}"))?;
-        self.extract_dir_recursive(dir_idx, Path::new(dest_path))
-    }
-
-    fn extract_dir_recursive(&mut self, dir_idx: usize, dest: &Path) -> Result<(), String> {
-        let dir_next = self.entries[dir_idx].size as usize;
-        let mut names = Vec::new();
-        let mut k = dir_idx + 1;
-        while k < dir_next && k < self.entries.len() {
-            names.push(entry_name(&self.entries, k, &self.str_table));
-            k = if self.entries[k].is_dir { self.entries[k].size as usize } else { k + 1 };
-        }
-        crate::extraction_paths::validate_names(names)?;
-        let mut k = dir_idx + 1;
-        while k < dir_next && k < self.entries.len() {
-            let e = self.entries[k].clone();
-            let name = entry_name(&self.entries, k, &self.str_table).to_string();
-            let child = dest.join(&name);
-            if e.is_dir {
-                std::fs::create_dir_all(&child)
-                    .map_err(|err| format!("Cannot create {:?}: {err}", child))?;
-                self.extract_dir_recursive(k, &child)?;
-                k = e.size as usize;
-            } else {
-                let mut out = File::create(&child)
-                    .map_err(|err| format!("Cannot create {:?}: {err}", child))?;
-                self.write_file_data(e.data as u64, e.size as u64, &mut out)?;
-                k += 1;
-            }
-        }
-        Ok(())
     }
 
     fn write_file_data(&mut self, disc_byte_off: u64, size: u64, out: &mut dyn Write) -> Result<(), String> {

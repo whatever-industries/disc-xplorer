@@ -237,6 +237,8 @@
   "File content": "Вміст файлу",
   "Filesystems": "Файлові системи",
   "Finished": "Готово",
+  "Finished with errors": "Завершено з помилками",
+  "Files that could not be extracted: {0}": "Не вдалося видобути файлів: {0}",
   "Finishing": "Оздоблення",
   "First (Home)": "Перший (Дім)",
   "Folder already exists. Choose another image name or location.": "Папка вже існує. Виберіть інше ім’я або розташування зображення.",

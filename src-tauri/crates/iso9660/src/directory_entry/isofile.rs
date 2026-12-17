@@ -69,6 +69,12 @@ impl<T: ISO9660Reader> ISOFile<T> {
         self.header.extent_loc
     }
 
+    /// First LBA holding file data: an extended attribute record, when there is
+    /// one, occupies the start of the extent.
+    pub fn data_lba(&self) -> u64 {
+        self.header.extent_loc as u64 + self.header.extended_attribute_record_length as u64
+    }
+
     /// Read the raw CD-ROM XA payload (2336 bytes) of one absolute-LBA sector.
     /// Returns 0 when the underlying source isn't a Mode 2 raw image. See
     /// [`crate::ISO9660Reader::read_raw_sector`].
@@ -86,12 +92,18 @@ impl<T: ISO9660Reader> ISOFile<T> {
     }
 
     pub fn read(&self) -> ISOFileReader<T> {
+        self.read_extent(self.data_lba(), self.size() as u64)
+    }
+
+    /// Read `size` bytes from `start_lba`, for callers that resolve a file's
+    /// layout (several extents, interleaving) themselves.
+    pub fn read_extent(&self, start_lba: u64, size: u64) -> ISOFileReader<T> {
         ISOFileReader {
             buf: [0; 2048],
             buf_lba: None,
             seek: 0,
-            start_lba: self.header.extent_loc,
-            size: self.size() as usize,
+            start_lba,
+            size: size as usize,
             file: self.file.clone(),
         }
     }
@@ -101,7 +113,7 @@ pub struct ISOFileReader<T: ISO9660Reader> {
     buf: [u8; 2048],
     buf_lba: Option<u64>,
     seek: usize,
-    start_lba: u32,
+    start_lba: u64,
     size: usize,
     file: FileRef<T>,
 }
@@ -115,7 +127,7 @@ impl<T: ISO9660Reader> Read for ISOFileReader<T> {
     fn read(&mut self, mut buf: &mut [u8]) -> io::Result<usize> {
         let mut seek = self.seek;
         while !buf.is_empty() && seek < self.size {
-            let lba = self.start_lba as u64 + (seek as u64 / 2048);
+            let lba = self.start_lba + (seek as u64 / 2048);
             if self.buf_lba != Some(lba) {
                 let count = self.file.read_at(&mut self.buf, lba)?;
                 if count != self.buf.len() {

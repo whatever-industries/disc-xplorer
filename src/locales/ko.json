@@ -237,6 +237,8 @@
   "File content": "파일 내용",
   "Filesystems": "파일 시스템",
   "Finished": "완료",
+  "Finished with errors": "오류와 함께 완료됨",
+  "Files that could not be extracted: {0}": "추출할 수 없는 파일: {0}",
   "Finishing": "마무리",
   "First (Home)": "첫 번째(홈)",
   "Folder already exists. Choose another image name or location.": "폴더가 이미 존재합니다. 다른 이미지 이름이나 위치를 선택하세요.",

@@ -485,8 +485,8 @@ impl Inspection {
                     }
                 }
                 (Some(a), Some(b)) => {
-                    let left = u64::from(a.size_bytes);
-                    let right = u64::from(b.size_bytes);
+                    let left = a.size_bytes;
+                    let right = b.size_bytes;
                     if left + right > budget {
                         issue =
                             Some("Hash budget exceeded. Compare this file separately.".to_owned());

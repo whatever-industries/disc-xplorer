@@ -46,7 +46,9 @@ mod disc_dump;
 mod optical_macos;
 use disc_dump::{RedumperDumpState, start_redumper_dump, cancel_redumper_dump, get_dump_job, refine_redumper_dump, inspect_redumper_dump, refine_existing_redumper_dump, preview_redumper_command};
 mod cdi_filesystem;
+mod extract_job;
 mod extraction_paths;
+use extract_job::{ExtractJob, ExtractReport};
 mod fat_filesystem;
 mod fatx_filesystem;
 mod gcm_filesystem;
@@ -76,6 +78,8 @@ mod zip_archive;
 mod cue_resolution_tests;
 #[cfg(test)]
 mod extraction_collision_tests;
+#[cfg(test)]
+mod extraction_integrity_tests;
 
 // Spawn a system tool without the AppImage's library/Python env overrides bleeding in.
 // Linux-only: used by the cdemu/udisksctl/lsblk disc-mounting helpers.
@@ -89,15 +93,24 @@ fn syscmd(program: &str) -> Command {
     cmd
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_dir_recursive(src: &Path, dst: &Path, job: &mut ExtractJob) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("Cannot create dir {:?}: {e}", dst))?;
     for entry in fs::read_dir(src).map_err(|e| format!("Cannot read dir {:?}: {e}", src))? {
         let entry = entry.map_err(|e| format!("Read error: {e}"))?;
         let child_dst = dst.join(entry.file_name());
         if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-            copy_dir_recursive(&entry.path(), &child_dst)?;
+            if let Err(e) = fs::read_dir(entry.path()) {
+                job.fail(&entry.path().to_string_lossy(), format!("Read error: {e}"));
+                continue;
+            }
+            copy_dir_recursive(&entry.path(), &child_dst, job)?;
         } else {
-            fs::copy(entry.path(), &child_dst).map_err(|e| format!("Copy error: {e}"))?;
+            job.file(&entry.path().to_string_lossy(), || {
+                fs::copy(entry.path(), &child_dst).map(|_| ()).map_err(|e| {
+                    let full = e.kind() == io::ErrorKind::StorageFull;
+                    format!("{}{e}", if full { extract_job::OUTPUT_FAILED } else { "Copy error: " })
+                })
+            })?;
         }
     }
     Ok(())
@@ -5064,16 +5077,41 @@ struct FlatInfo {
     total_sectors: u64,
 }
 
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+// Containers whose readers present the decoded disc as one seekable stream of
+// 2048-byte sectors, so they can be compared in bulk like a plain image.
+fn is_disc_container(path: &Path) -> bool {
+    matches!(ext_of(path).as_str(), "rvz" | "wia" | "gcz" | "wbfs" | "wux")
+}
+
+impl FlatInfo {
+    // The same bytes the sector view shows, never the container's own.
+    fn open(&self) -> Result<Box<dyn ReadSeek>, String> {
+        let path = &self.path;
+        Ok(match ext_of(path).as_str() {
+            "rvz" | "wia" => Box::new(wia_reader::WiaReader::open(path).map_err(|e| format!("WIA/RVZ: {e}"))?),
+            "gcz" => Box::new(gcz_reader::GczReader::open(path).map_err(|e| format!("GCZ: {e}"))?),
+            "wbfs" => Box::new(wbfs_reader::WbfsReader::open(path).map_err(|e| format!("WBFS: {e}"))?),
+            "wux" => Box::new(wux_reader::WuxReader::open(path).map_err(|e| format!("WUX: {e}"))?),
+            _ => Box::new(File::open(path).map_err(|e| e.to_string())?),
+        })
+    }
+}
+
 fn flat_info(image_path: &str) -> Option<FlatInfo> {
     let path = Path::new(image_path);
     let lower = image_path.to_lowercase();
+    if is_disc_container(path) {
+        let total_sectors = source_raw_size(path)? / 2048;
+        return (total_sectors > 0).then(|| FlatInfo { path: path.to_path_buf(), sector_size: 2048, data_offset: 0, total_sectors });
+    }
     // Compressed / special formats — cannot do raw bulk reads.
     if lower.ends_with(".chd") || lower.ends_with(".cso") || lower.ends_with(".ciso") || lower.ends_with(".zso")
-        || lower.ends_with(".ecm") || lower.ends_with(".uif") || lower.ends_with(".wbfs")
-        || lower.ends_with(".wux") || lower.ends_with(".skeleton.zst")
+        || lower.ends_with(".ecm") || lower.ends_with(".uif") || lower.ends_with(".skeleton.zst")
         || lower.ends_with(".iso.zst") || lower.ends_with(".img.zst")
         || is_aaru_ext(&lower) || lower.ends_with(".scram") || lower.ends_with(".sdram") || lower.ends_with(".sbram")
-        || lower.ends_with(".wud")
     {
         return None;
     }
@@ -5424,7 +5462,7 @@ fn write_text_file(dest_path: String, content: String) -> Result<(), String> {
     std::fs::write(&dest_path, content).map_err(|e| format!("Cannot write {dest_path}: {e}"))
 }
 
-// Fast bulk comparison for flat (non-compressed) images with the same sector stride.
+// Fast bulk comparison for images readable as a flat stream with the same sector stride.
 // Reads both files CHUNK_BYTES at a time; within a differing chunk, finds the exact sector.
 fn find_diff_flat(
     a: &FlatInfo, b: &FlatInfo,
@@ -5438,8 +5476,8 @@ fn find_diff_flat(
     let ss = a.sector_size;
     let chunk_sectors = (CHUNK_BYTES / ss).max(1);
 
-    let mut fa = File::open(&a.path).map_err(|e| e.to_string())?;
-    let mut fb = File::open(&b.path).map_err(|e| e.to_string())?;
+    let mut fa = a.open()?;
+    let mut fb = b.open()?;
     let mut buf_a = vec![0u8; (chunk_sectors * ss) as usize];
     let mut buf_b = vec![0u8; (chunk_sectors * ss) as usize];
 
@@ -5486,7 +5524,8 @@ fn find_diff_flat(
     Ok(None)
 }
 
-#[tauri::command]
+// Off the UI thread: a decoded comparison of a whole disc takes many seconds.
+#[tauri::command(async)]
 fn find_diff_sector(
     image_path_a: String,
     image_path_b: String,
@@ -6450,8 +6489,8 @@ pub struct DiscEntry {
     pub name: String,
     pub is_dir: bool,
     pub lba: u32,
-    pub size: u32,
-    pub size_bytes: u32,
+    pub size: u64,
+    pub size_bytes: u64,
     pub modified: String,
     // Erased-but-recoverable directory entry (UDF deleted FID, FATX 0xE5).
     pub deleted: bool,
@@ -6472,13 +6511,44 @@ fn collect_entries<T: ISO9660Reader>(fs: &ISO9660<T>, dir_path: &str, ns: NameSp
     };
 
     let mut seen = std::collections::HashSet::new();
-    let mut entries = Vec::new();
+    let mut entries: Vec<DiscEntry> = Vec::new();
+    // A file too large for one extent repeats its directory record, flagged
+    // "more to follow" on all but the last. While that is open, this holds the
+    // file being continued and where it was listed (None if it was skipped).
+    let mut continued: Option<(String, u16, bool, Option<usize>)> = None;
     for item in dir.contents() {
         let item = item.map_err(|e| format!("Read error: {e}"))?;
         let mut name = item.identifier().to_string();
+        let open = continued.take();
         if matches!(name.as_str(), "\0" | "\x01" | "." | "..") { continue; }
 
         let header = item.header();
+        if let DirectoryEntry::File(f) = &item {
+            let associated = header.file_flags.bits() & 0x04 != 0;
+            let same = open.filter(|(id, version, assoc, _)| *id == name && *version == f.version && *assoc == associated);
+            let index = match same {
+                Some((.., index)) => {
+                    if let Some(i) = index {
+                        let (size, is_xa) = xa_aware_size(f);
+                        entries[i].size += size;
+                        entries[i].size_bytes += size;
+                        entries[i].is_xa |= is_xa;
+                    }
+                    if header.file_flags.bits() & 0x80 != 0 {
+                        continued = Some((name, f.version, associated, index));
+                    }
+                    continue;
+                }
+                None => {
+                    let listed = if associated { format!("{name}.[R]") } else { name.clone() };
+                    let skipped = (associated && !show_forks) || seen.contains(&(listed, header.extent_loc));
+                    (!skipped).then_some(entries.len())
+                }
+            };
+            if header.file_flags.bits() & 0x80 != 0 {
+                continued = Some((name.clone(), f.version, associated, index));
+            }
+        }
         // ISO9660 "associated files" (flag bit 2) are Apple/Mac hybrid resource forks
         // stored under the same name as their data fork. By default we hide them
         // (the data fork is the real file, and it avoids confusing same-name
@@ -6494,7 +6564,7 @@ fn collect_entries<T: ISO9660Reader>(fs: &ISO9660<T>, dir_path: &str, ns: NameSp
         let (is_dir, size, is_xa, modified) = match &item {
             DirectoryEntry::Directory(d) => {
                 let t = d.time();
-                (true, 0u32, false, format!("{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                (true, 0u64, false, format!("{}-{:02}-{:02} {:02}:{:02}:{:02}",
                     t.year(), t.month() as u8, t.day(), t.hour(), t.minute(), t.second()))
             }
             DirectoryEntry::File(f) => {
@@ -6604,34 +6674,35 @@ fn build_appledouble(rsrc: &[u8]) -> Vec<u8> {
 }
 
 // If `file_path` has a resource fork, write `._NAME` next to its extracted data fork.
-fn write_appledouble_sidecar<T: ISO9660Reader>(fs: &ISO9660<T>, file_path: &str, dest_path: &str, ns: NameSpace) {
-    let Ok(rsrc) = open_resource_fork(fs, file_path, ns) else { return };
+fn write_appledouble_sidecar<T: ISO9660Reader>(fs: &ISO9660<T>, file_path: &str, dest_path: &str, ns: NameSpace) -> Result<(), String> {
+    if open_resource_fork(fs, file_path, ns).is_err() { return Ok(()); }
     let mut buf = Vec::new();
-    if io::copy(&mut rsrc.read(), &mut buf).is_err() { return; }
+    copy_file_from_fs(fs, &format!("{file_path}.[R]"), &mut buf, ns).map_err(|e| format!("Resource fork: {e}"))?;
     let dest = Path::new(dest_path);
-    let Some(name) = dest.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    let Some(name) = dest.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Ok(()) };
     let sidecar = dest.with_file_name(format!("._{name}"));
-    let _ = std::fs::write(sidecar, build_appledouble(&buf));
+    entry_tools::write_to_path(&sidecar.to_string_lossy(), |out| {
+        out.write_all(&build_appledouble(&buf)).map_err(|e| format!("Write error: {e}"))
+    })
 }
 
 fn extract_file_from_fs<T: ISO9660Reader>(fs: &ISO9660<T>, file_path: &str, dest_path: &str, ns: NameSpace) -> Result<(), String> {
     entry_tools::write_to_path(dest_path, |out| copy_file_from_fs(fs, file_path, out, ns))?;
     if !file_path.ends_with(".[R]") && APPLE_DOUBLE.with(|c| c.get()) {
-        write_appledouble_sidecar(fs, file_path, dest_path, ns);
+        write_appledouble_sidecar(fs, file_path, dest_path, ns)?;
     }
     Ok(())
 }
 
 fn copy_file_from_fs<T: ISO9660Reader>(fs: &ISO9660<T>, file_path: &str, dest: &mut dyn Write, ns: NameSpace) -> Result<(), String> {
-    let iso_file = if let Some(base) = file_path.strip_suffix(".[R]") {
-        open_resource_fork(fs, base, ns)?
-    } else {
-        match fs.open_view(file_path, ns).map_err(|e| format!("Path error: {e}"))? {
-            Some(DirectoryEntry::File(f)) => f,
-            Some(_) => return Err(format!("{file_path} is not a file")),
-            None => return Err(format!("File not found: {file_path}")),
-        }
+    // Large files span several extents, and an extent can open with an extended
+    // attribute record or be interleaved with another file. The ranges account
+    // for all three.
+    let (entry, location) = entry_tools::iso_resolve(fs, file_path, ns)?;
+    let DirectoryEntry::File(iso_file) = entry else {
+        return Err(format!("{file_path} is not a file"));
     };
+    let Some(first) = location.ranges.first() else { return Ok(()) }; // empty file
     // On a raw CD-ROM (Mode 2 / 2352-byte sectors), CD-ROM XA streaming files
     // (audio/video — PSX .XA / .STR, VCD .DAT, CD Extra MPEG, etc.) carry more
     // content per sector than the 2048 the directory record implies; the logical
@@ -6645,15 +6716,12 @@ fn copy_file_from_fs<T: ISO9660Reader>(fs: &ISO9660<T>, file_path: &str, dest: &
     // offset 2. Form is decided per sector — a file can legitimately mix Form 1
     // and Form 2 sectors — so we slice each sector's own user-data field rather
     // than applying one fixed width to the whole file.
-    let start_lba = iso_file.extent_lba() as u64;
     let mut probe = [0u8; 2336];
-    let probed = iso_file.read_raw_sector(start_lba, &mut probe).unwrap_or(0);
+    let probed = iso_file.read_raw_sector(first.start_lba, &mut probe).unwrap_or(0);
     if probed >= 8 && (probe[2] & 0x60) != 0 {
         let mode = xa_mode();
-        let sectors = (iso_file.size() as u64).div_ceil(2048);
         let mut sec = [0u8; 2352];
-        for i in 0..sectors {
-            let lba = start_lba + i;
+        for lba in location.ranges.iter().flat_map(|r| r.start_lba..=r.end_lba) {
             let n = if mode == XA_RAW {
                 iso_file.read_full_sector(lba, &mut sec)
             } else {
@@ -6680,8 +6748,10 @@ fn copy_file_from_fs<T: ISO9660Reader>(fs: &ISO9660<T>, file_path: &str, dest: &
             dest.write_all(out).map_err(|e| format!("Write error: {e}"))?;
         }
     } else {
-        let mut reader = iso_file.read();
-        io::copy(&mut reader, dest).map_err(|e| format!("Write error: {e}"))?;
+        for range in &location.ranges {
+            let mut reader = iso_file.read_extent(range.start_lba, range.byte_len(2048));
+            io::copy(&mut reader, dest).map_err(|e| format!("Read error: {e}"))?;
+        }
     }
 
     Ok(())
@@ -6703,14 +6773,12 @@ fn copy_file_from_fs<T: ISO9660Reader>(fs: &ISO9660<T>, file_path: &str, dest: &
 // which is every PSX .STR seen so far, they all open 0x48 — reads low because later
 // sectors turn out to be 2324. Carmageddon's LOSE.STR shows 1,177,600 and extracts
 // 1,197,196.
-fn xa_aware_size<T: ISO9660Reader>(f: &iso9660::ISOFile<T>) -> (u32, bool) {
-    let logical = f.size();
+fn xa_aware_size<T: ISO9660Reader>(f: &iso9660::ISOFile<T>) -> (u64, bool) {
+    let logical = f.size() as u64;
     let mut probe = [0u8; 2336];
-    let raw = f.read_raw_sector(f.extent_lba() as u64, &mut probe).unwrap_or(0) >= 8;
+    let raw = f.read_raw_sector(f.data_lba(), &mut probe).unwrap_or(0) >= 8;
     if raw && (probe[2] & 0x60) != 0 {
-        let sectors = (logical as u64).div_ceil(2048);
-        let size = (sectors * xa_user_data_len(probe[2]) as u64).min(u32::MAX as u64) as u32;
-        (size, true)
+        (logical.div_ceil(2048) * xa_user_data_len(probe[2]) as u64, true)
     } else {
         (logical, false)
     }
@@ -6841,15 +6909,28 @@ struct ExtractItem {
 
 fn enumerate_tree<F: ExtractFs>(
     fs: &mut F,
+    job: &mut ExtractJob,
     src_dir: &str,
     dest_root: &Path,
     dirs: &mut Vec<(PathBuf, String)>,
     files: &mut Vec<ExtractItem>,
     depth: u32,
 ) -> Result<(), String> {
-    if depth > 128 { return Ok(()); }
+    job.check_cancelled()?;
+    if depth > 128 {
+        job.fail(src_dir, "Folders are nested too deeply".to_string());
+        return Ok(());
+    }
     let base = src_dir.trim_end_matches('/');
-    let entries = fs.ls(src_dir)?;
+    let entries = match fs.ls(src_dir) {
+        Ok(entries) => entries,
+        // Only the folder the user asked for has to be readable.
+        Err(e) if depth > 0 => {
+            job.fail(src_dir, e);
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     extraction_paths::validate_names(entries.iter()
         .filter(|e| !matches!(e.name.as_str(), "" | "." | ".."))
         .map(|e| e.name.as_str()))?;
@@ -6859,7 +6940,7 @@ fn enumerate_tree<F: ExtractFs>(
         let child_dest = dest_root.join(sanitize_component(&e.name));
         if e.is_dir {
             dirs.push((child_dest.clone(), e.modified));
-            enumerate_tree(fs, &child_src, &child_dest, dirs, files, depth + 1)?;
+            enumerate_tree(fs, job, &child_src, &child_dest, dirs, files, depth + 1)?;
         } else {
             files.push(ExtractItem { src: child_src, dest: child_dest, modified: e.modified });
         }
@@ -6869,17 +6950,16 @@ fn enumerate_tree<F: ExtractFs>(
 
 fn extract_dir_tree<F: ExtractFs>(
     mut fs: F,
-    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    job: &mut ExtractJob,
     src_dir: &str,
     dest_path: &str,
 ) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
     let dest_root = PathBuf::from(dest_path);
     std::fs::create_dir_all(&dest_root).map_err(|e| format!("Cannot create directory: {e}"))?;
 
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    enumerate_tree(&mut fs, src_dir, &dest_root, &mut dirs, &mut files, 0)?;
+    enumerate_tree(&mut fs, job, src_dir, &dest_root, &mut dirs, &mut files, 0)?;
 
     // Recreate the directory skeleton first so empty directories survive.
     for (d, _) in &dirs {
@@ -6887,10 +6967,10 @@ fn extract_dir_tree<F: ExtractFs>(
     }
 
     for f in &files {
-        if cancel.load(Ordering::SeqCst) { return Err("__cancelled__".to_string()); }
         if let Some(parent) = f.dest.parent() { let _ = std::fs::create_dir_all(parent); }
-        fs.get(&f.src, &f.dest.to_string_lossy())?;
-        apply_entry_mtime(&f.dest, &f.modified);
+        if job.file(&f.src, || fs.get(&f.src, &f.dest.to_string_lossy()))? {
+            apply_entry_mtime(&f.dest, &f.modified);
+        }
     }
     // Directory mtimes last (deepest first) — file writes above would bump them.
     for (d, modified) in dirs.iter().rev() {
@@ -6900,10 +6980,10 @@ fn extract_dir_tree<F: ExtractFs>(
 }
 
 // Route a directory extraction through the walker. `$fs` is the opened
-// filesystem (consumed by value); `cancel` is the save_directory local.
+// filesystem (consumed by value); `$job` carries cancellation and failures.
 macro_rules! extract_tree {
-    ($cancel:expr, $fs:expr, $src:expr, $dest:expr) => {
-        extract_dir_tree($fs, &$cancel, $src, $dest)
+    ($job:expr, $fs:expr, $src:expr, $dest:expr) => {
+        extract_dir_tree($fs, $job, $src, $dest)
     };
 }
 
@@ -7044,7 +7124,7 @@ fn el_torito_list(track: &DataTrack, dir_path: &str) -> Result<Vec<DiscEntry>, S
     Ok(images.into_iter().map(|img| DiscEntry {
         is_xa: false,
         deleted: false,
-        name: img.name, is_dir: false, lba: img.lba, size: img.size, size_bytes: img.size, modified: String::new(),
+        name: img.name, is_dir: false, lba: img.lba, size: img.size.into(), size_bytes: img.size.into(), modified: String::new(),
     }).collect())
 }
 
@@ -7072,13 +7152,13 @@ fn el_torito_extract_to(track: &DataTrack, file_path: &str, out: &mut dyn Write)
 }
 
 // Extract every El Torito boot image into `dest_dir`.
-fn el_torito_extract_dir(track: &DataTrack, dest_dir: &str) -> Result<(), String> {
+fn el_torito_extract_dir(track: &DataTrack, dest_dir: &str, job: &mut ExtractJob) -> Result<(), String> {
     let mut f = File::open(&track.bin_path).map_err(|e| format!("Cannot open: {e}"))?;
     let images = parse_el_torito(&mut f, track)?;
     fs::create_dir_all(dest_dir).map_err(|e| format!("Cannot create dir: {e}"))?;
     for img in &images {
         let dest = Path::new(dest_dir).join(&img.name);
-        el_torito_extract(track, &img.name, &dest.to_string_lossy())?;
+        job.file(&img.name, || el_torito_extract(track, &img.name, &dest.to_string_lossy()))?;
     }
     Ok(())
 }
@@ -7160,7 +7240,7 @@ fn path_table_list(track: &DataTrack, dir_path: &str) -> Result<Vec<DiscEntry>, 
 
 macro_rules! with_fs {
     ($image_path:expr, $fs:ident, $body:expr) => {{
-        let path = $image_path.as_str();
+        let path: &str = $image_path.as_ref();
         let lower = path.to_lowercase();
         if lower.ends_with(".cue") {
             let $fs = open_iso_fs_for_cue(Path::new(path))?;
@@ -7824,30 +7904,10 @@ fn wiiu_gm_derive_key_from_si(
 // Open and parse the GM partition FST.
 // Returns (gm_fst, disc_reader, gm_title_key).
 fn open_wiiu_gm_fst(path: &Path) -> Result<(WiiUFst, Box<dyn WiiUDisc>, [u8; 16]), String> {
-    let (mut reader, sector_size) = open_wiiu_disc(path)?;
-    let disc_key = load_title_key(path);
-
-    // Parse the SI FST to locate the GM ticket.
-    let si_fst = {
-        reader.seek(SeekFrom::Start(WIIU_SI_FST_OFFSET))
-            .map_err(|e| format!("WiiU SI seek: {e}"))?;
-        let mut buf = vec![0u8; 0x8000];
-        let n = reader.read(&mut buf).map_err(|e| format!("WiiU SI read: {e}"))?;
-        buf.truncate(n);
-        if buf.starts_with(b"FST\0") {
-            parse_wiiu_fst(&buf, sector_size, WIIU_SI_FST_OFFSET)?
-        } else {
-            let key = disc_key.ok_or_else(|| {
-                "Wii U disc is encrypted; place a matching .key file alongside it".to_string()
-            })?;
-            let mut dec = buf;
-            wiiu_decrypt_sector(&key, &mut dec);
-            if !dec.starts_with(b"FST\0") {
-                return Err("Wii U SI FST decryption failed — wrong .key file?".to_string());
-            }
-            parse_wiiu_fst(&dec, sector_size, WIIU_SI_FST_OFFSET)?
-        }
-    };
+    // A cleartext SI partition means a CAT-R disc, whatever .key file sits beside
+    // the image: no disc key, and a ticket wrapped with the dev common key.
+    let (si_fst, mut reader, disc_key) = open_wiiu_si_fst(path)?;
+    let (_, sector_size) = open_wiiu_disc(path)?;
 
     // Derive the GM title key from the SI partition ticket.
     let gm_title_key = wiiu_gm_derive_key_from_si(&si_fst, &mut *reader, disc_key.as_ref())?;
@@ -7927,6 +7987,7 @@ fn wiiu_gm_fst_extract_file_to<R: Read + Seek>(
 fn wiiu_gm_fst_extract_dir<R: Read + Seek>(
     fst: &WiiUFst, reader: &mut R, dir_path: &str, dest_path: &str,
     title_key: &[u8; 16],
+    job: &mut ExtractJob,
 ) -> Result<(), String> {
     let dir_idx = fst.find_entry(dir_path)
         .ok_or_else(|| format!("WiiU GM: directory not found: {dir_path}"))?;
@@ -7946,9 +8007,9 @@ fn wiiu_gm_fst_extract_dir<R: Read + Seek>(
             format!("{dir_path}/{name}")
         };
         if fst.is_dir(idx) {
-            wiiu_gm_fst_extract_dir(fst, reader, &child_src, &child_dest, title_key)?;
+            wiiu_gm_fst_extract_dir(fst, reader, &child_src, &child_dest, title_key, job)?;
         } else {
-            wiiu_gm_fst_extract_file(fst, reader, &child_src, &child_dest, title_key)?;
+            job.file(&child_src, || wiiu_gm_fst_extract_file(fst, reader, &child_src, &child_dest, title_key))?;
         }
     }
     Ok(())
@@ -8041,7 +8102,7 @@ fn wiiu_fst_list_dir(fst: &WiiUFst, dir_path: &str) -> Result<Vec<DiscEntry>, St
     for idx in fst.list_children(dir_idx) {
         let is_dir = fst.is_dir(idx);
         let e = &fst.entries[idx];
-        let size_bytes = if is_dir { 0 } else { e.size };
+        let size_bytes = if is_dir { 0 } else { e.size.into() };
         let lba = if is_dir { 0 } else { (fst.disc_offset(idx) / 2048) as u32 };
         entries.push(DiscEntry {
             is_xa: false,
@@ -8084,6 +8145,7 @@ fn wiiu_fst_extract_file_to<R: Read + Seek>(
 fn wiiu_fst_extract_dir<R: Read + Seek>(
     fst: &WiiUFst, reader: &mut R, dir_path: &str, dest_path: &str,
     title_key: Option<&[u8; 16]>,
+    job: &mut ExtractJob,
 ) -> Result<(), String> {
     let dir_idx = fst.find_entry(dir_path)
         .ok_or_else(|| format!("WiiU: directory not found: {dir_path}"))?;
@@ -8103,9 +8165,9 @@ fn wiiu_fst_extract_dir<R: Read + Seek>(
             format!("{dir_path}/{name}")
         };
         if fst.is_dir(idx) {
-            wiiu_fst_extract_dir(fst, reader, &child_src, &child_dest, title_key)?;
+            wiiu_fst_extract_dir(fst, reader, &child_src, &child_dest, title_key, job)?;
         } else {
-            wiiu_fst_extract_file(fst, reader, &child_src, &child_dest, title_key)?;
+            job.file(&child_src, || wiiu_fst_extract_file(fst, reader, &child_src, &child_dest, title_key))?;
         }
     }
     Ok(())
@@ -9071,7 +9133,7 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
             let name = entry.file_name().to_string_lossy().into_owned();
             let meta = entry.metadata().map_err(|e| format!("Metadata error: {e}"))?;
             let is_dir = meta.is_dir();
-            let size_bytes = if is_dir { 0 } else { meta.len() as u32 };
+            let size_bytes = if is_dir { 0 } else { meta.len() };
             let modified = meta.modified().ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| unix_secs_to_string(d.as_secs()))
@@ -10175,29 +10237,33 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
 }
 
 #[tauri::command]
-async fn save_directory(cancel_state: tauri::State<'_, ExtractCancelState>, image_path: String, dir_path: String, dest_path: String, filesystem: Option<String>, apple_double: bool, xa_mode: u8) -> Result<(), String> {
+async fn save_directory(cancel_state: tauri::State<'_, ExtractCancelState>, image_path: String, dir_path: String, dest_path: String, filesystem: Option<String>, apple_double: bool, xa_mode: u8) -> Result<ExtractReport, String> {
     // NOTE: must stay `async` — a synchronous command runs on the UI thread and
     // would freeze the interface (and prevent the progress modal from painting)
     // for the duration of the extraction.
-    let dest_path = sanitize_dest_leaf(&dest_path);
     // AppleDouble sidecars for resource forks, and the CD-XA extraction mode (both
-    // read by extract_file_from_fs). The body below is synchronous, so these
+    // read by extract_file_from_fs). Extraction is synchronous, so these
     // thread-locals stay valid throughout.
     APPLE_DOUBLE.with(|c| c.set(apple_double));
     XA_MODE.with(|c| c.set(xa_mode));
-    let path = image_path.as_str();
     cancel_state.0.store(false, std::sync::atomic::Ordering::SeqCst);
-    let cancel = cancel_state.0.clone();
+    let mut job = ExtractJob::new(cancel_state.0.clone());
+    extract_directory(&image_path, &dir_path, &dest_path, filesystem, &mut job)?;
+    Ok(job.report)
+}
+
+fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Option<String>, job: &mut ExtractJob) -> Result<(), String> {
+    let dest_path = sanitize_dest_leaf(dest_path);
 
     if let Some(volume) = lindbergh::select(Path::new(path), filesystem.as_deref())? {
         let fs = volume.open(Path::new(path))?;
-        return extract_tree!(cancel, IsoExtract { fs: &fs, ns: NameSpace::Iso }, &dir_path, &dest_path);
+        return extract_tree!(job, IsoExtract { fs: &fs, ns: NameSpace::Iso }, dir_path, &dest_path);
     }
 
     if needs_raw_volume(path) {
         let mut raw = open_raw_volume(path)?;
         let name = raw_volume_fs(&mut raw, filesystem.as_deref());
-        return with_raw_volume!(raw, fs, Some(name.as_str()), extract_tree!(cancel, fs, &dir_path, &dest_path));
+        return with_raw_volume!(raw, fs, Some(name.as_str()), extract_tree!(job, fs, dir_path, &dest_path));
     }
 
     if Path::new(path).is_dir() {
@@ -10206,7 +10272,7 @@ async fn save_directory(cancel_state: tauri::State<'_, ExtractCancelState>, imag
         } else {
             Path::new(path).join(dir_path.trim_start_matches('/'))
         };
-        copy_dir_recursive(&src, Path::new(&dest_path))?;
+        copy_dir_recursive(&src, Path::new(&dest_path), job)?;
         return Ok(());
     }
 
@@ -10220,191 +10286,205 @@ async fn save_directory(cancel_state: tauri::State<'_, ExtractCancelState>, imag
     // KryoFlux flux dump: decode the stream set to a sector image, mount FAT.
     if lower.ends_with(".raw") && kryoflux::is_kryoflux_stream(Path::new(path)) {
         let img = kryoflux::floppy_image(Path::new(path))?;
-        return extract_tree!(cancel, fat_filesystem::FatFs::new(std::io::Cursor::new(img))?, &dir_path, &dest_path);
+        return extract_tree!(job, fat_filesystem::FatFs::new(std::io::Cursor::new(img))?, dir_path, &dest_path);
     }
 
     if lower.ends_with(".cue") || lower.ends_with(".mds") || lower.ends_with(".nrg") || lower.ends_with(".ccd") || lower.ends_with(".cdi") || lower.ends_with(".gdi") || lower.ends_with(".b5t") || lower.ends_with(".b6t") || lower.ends_with(".cif") {
         let track = parse_track(path)?;
         if filesystem.as_deref() == Some("El Torito") {
-            el_torito_extract_dir(&track, &dest_path)
+            el_torito_extract_dir(&track, &dest_path, job)
         } else if filesystem.as_deref() == Some("Path Table") {
             Err("Path Table is a directory index; extract files via the ISO 9660 view".to_string())
         } else {
             match detect_track_fs(&track, &filesystem) {
-                TrackFs::Cdi => extract_tree!(cancel, open_cdi_fs(&track)?, &dir_path, &dest_path),
-                TrackFs::Pce => extract_tree!(cancel, open_pce_fs(&track)?, &dir_path, &dest_path),
-                TrackFs::ThreeDo => extract_tree!(cancel, open_threedo_fs(&track)?, &dir_path, &dest_path),
-                TrackFs::Xdvdfs => extract_tree!(cancel, open_xdvdfs_fs(&track)?, &dir_path, &dest_path),
-                TrackFs::Gcm => extract_tree!(cancel, open_gcm_fs(&track)?, &dir_path, &dest_path),
-                TrackFs::Hfs => extract_tree!(cancel, open_hfs_fs(&track)?, &dir_path, &dest_path),
-                TrackFs::Udf => extract_tree!(cancel, open_udf_fs(&track)?, &dir_path, &dest_path),
+                TrackFs::Cdi => extract_tree!(job, open_cdi_fs(&track)?, dir_path, &dest_path),
+                TrackFs::Pce => extract_tree!(job, open_pce_fs(&track)?, dir_path, &dest_path),
+                TrackFs::ThreeDo => extract_tree!(job, open_threedo_fs(&track)?, dir_path, &dest_path),
+                TrackFs::Xdvdfs => extract_tree!(job, open_xdvdfs_fs(&track)?, dir_path, &dest_path),
+                TrackFs::Gcm => extract_tree!(job, open_gcm_fs(&track)?, dir_path, &dest_path),
+                TrackFs::Hfs => extract_tree!(job, open_hfs_fs(&track)?, dir_path, &dest_path),
+                TrackFs::Udf => extract_tree!(job, open_udf_fs(&track)?, dir_path, &dest_path),
                 TrackFs::Iso if lower.ends_with(".cue") =>
-                    extract_tree!(cancel, IsoExtract { fs: &open_iso_fs_for_cue(Path::new(path))?, ns }, &dir_path, &dest_path),
+                    extract_tree!(job, IsoExtract { fs: &open_iso_fs_for_cue(Path::new(path))?, ns }, dir_path, &dest_path),
                 TrackFs::Iso =>
-                    extract_tree!(cancel, IsoExtract { fs: &open_iso_fs(&track)?, ns }, &dir_path, &dest_path),
+                    extract_tree!(job, IsoExtract { fs: &open_iso_fs(&track)?, ns }, dir_path, &dest_path),
             }
         }
     } else if lower.ends_with(".chd") {
         // Callers do not always name a filesystem; detect rather than assume ISO.
         let filesystem = filesystem.or_else(|| detect_filesystems_chd(Path::new(path)).into_iter().next());
         if filesystem.as_deref() == Some("3DO OperaFS") {
-            extract_tree!(cancel, open_threedo_chd(Path::new(path))?, &dir_path, &dest_path)
+            extract_tree!(job, open_threedo_chd(Path::new(path))?, dir_path, &dest_path)
         } else if filesystem.as_deref() == Some("XDVDFS") {
-            extract_tree!(cancel, open_xdvdfs_chd(Path::new(path))?, &dir_path, &dest_path)
+            extract_tree!(job, open_xdvdfs_chd(Path::new(path))?, dir_path, &dest_path)
         } else if filesystem.as_deref() == Some("GameCube GCM") || filesystem.as_deref() == Some("Wii GCM") {
-            extract_tree!(cancel, open_gcm_chd(Path::new(path))?, &dir_path, &dest_path)
+            extract_tree!(job, open_gcm_chd(Path::new(path))?, dir_path, &dest_path)
         } else {
-            extract_tree!(cancel, IsoExtract { fs: &open_chd_iso(Path::new(path))?, ns }, &dir_path, &dest_path)
+            extract_tree!(job, IsoExtract { fs: &open_chd_iso(Path::new(path))?, ns }, dir_path, &dest_path)
         }
     } else if lower.ends_with(".cso") || lower.ends_with(".ciso") || lower.ends_with(".zso") {
-        extract_tree!(cancel, IsoExtract { fs: &open_cso_fs(Path::new(path))?, ns }, &dir_path, &dest_path)
+        extract_tree!(job, IsoExtract { fs: &open_cso_fs(Path::new(path))?, ns }, dir_path, &dest_path)
     } else if lower.ends_with(".ecm") {
-        extract_tree!(cancel, IsoExtract { fs: &open_ecm_fs(Path::new(path))?, ns }, &dir_path, &dest_path)
+        extract_tree!(job, IsoExtract { fs: &open_ecm_fs(Path::new(path))?, ns }, dir_path, &dest_path)
     } else if lower.ends_with(".uif") {
-        extract_tree!(cancel, IsoExtract { fs: &open_uif_fs(Path::new(path))?, ns }, &dir_path, &dest_path)
+        extract_tree!(job, IsoExtract { fs: &open_uif_fs(Path::new(path))?, ns }, dir_path, &dest_path)
     } else if is_aaru_ext(&lower) {
         Err("AaruFormat full browsing is not yet supported".to_string())
     } else if lower.ends_with(".skeleton") {
-        extract_tree!(cancel, IsoExtract { fs: &open_skeleton_fs(Path::new(path))?, ns }, &dir_path, &dest_path)
+        extract_tree!(job, IsoExtract { fs: &open_skeleton_fs(Path::new(path))?, ns }, dir_path, &dest_path)
     } else if lower.ends_with(".skeleton.zst") || lower.ends_with(".iso.zst") || lower.ends_with(".img.zst") {
-        extract_tree!(cancel, IsoExtract { fs: &open_zst_fs(Path::new(path))?, ns }, &dir_path, &dest_path)
+        extract_tree!(job, IsoExtract { fs: &open_zst_fs(Path::new(path))?, ns }, dir_path, &dest_path)
     } else if lower.ends_with(".wbfs") {
-        with_wbfs_gcm!(Path::new(path), fs, fs.extract_directory(&dir_path, &dest_path))
+        with_wbfs_gcm!(Path::new(path), fs, extract_tree!(job, fs, dir_path, &dest_path))
     } else if lower.ends_with(".gcz") {
-        with_gcz_gcm!(Path::new(path), fs, fs.extract_directory(&dir_path, &dest_path))
+        with_gcz_gcm!(Path::new(path), fs, extract_tree!(job, fs, dir_path, &dest_path))
     } else if lower.ends_with(".rvz") || lower.ends_with(".wia") {
-        with_wia_gcm!(Path::new(path), fs, fs.extract_directory(&dir_path, &dest_path))
+        with_wia_gcm!(Path::new(path), fs, extract_tree!(job, fs, dir_path, &dest_path))
     } else if lower.ends_with(".wua") {
-        zarchive::ZArchive::open(Path::new(path))?.extract_directory(&dir_path, &dest_path)
+        zarchive::ZArchive::open(Path::new(path))?.extract_directory(dir_path, &dest_path, job)
     } else if is_nds_path(&lower) {
-        nitro_filesystem::NitroFs::open(Path::new(path))?.extract_directory(&dir_path, &dest_path)
+        nitro_filesystem::NitroFs::open(Path::new(path))?.extract_directory(dir_path, &dest_path, job)
     } else if lower.ends_with(".cab") {
-        cab_archive::CabArchive::open(Path::new(path))?.extract_directory(&dir_path, &dest_path)
+        cab_archive::CabArchive::open(Path::new(path))?.extract_directory(dir_path, &dest_path, job)
     } else if lower.ends_with(".vpk") {
-        vpk_archive::VpkArchive::open(Path::new(path))?.extract_directory(&dir_path, &dest_path)
+        vpk_archive::VpkArchive::open(Path::new(path))?.extract_directory(dir_path, &dest_path, job)
     } else if is_zip_path(&lower) {
-        zip_archive::ZipArchive::open(Path::new(path))?.extract_directory(&dir_path, &dest_path)
+        zip_archive::ZipArchive::open(Path::new(path))?.extract_directory(dir_path, &dest_path, job)
     } else if is_tar_path(&lower) {
-        tar_archive::TarArchive::open(Path::new(path))?.extract_directory(&dir_path, &dest_path)
+        tar_archive::TarArchive::open(Path::new(path))?.extract_directory(dir_path, &dest_path, job)
     } else if lower.ends_with(".wux") || lower.ends_with(".wud") {
         let p = Path::new(path);
         let norm = dir_path.trim_start_matches('/');
+        if norm.is_empty() {
+            // The root lists two partitions, each with its own file table. One
+            // can be unreadable (a missing key) while the other is fine.
+            let mut opened = false;
+            for partition in ["SI", "GM"] {
+                let dest = format!("{dest_path}/{partition}");
+                match extract_directory(path, partition, &dest, None, job) {
+                    Ok(()) => opened = true,
+                    Err(e) if extract_job::is_fatal(&e) || (partition == "GM" && !opened) => return Err(e),
+                    Err(e) => job.fail(&format!("/{partition}"), e),
+                }
+            }
+            return Ok(());
+        }
         if norm == "GM" || norm.starts_with("GM/") {
             let inner = norm.strip_prefix("GM").unwrap();
             let inner = if inner.is_empty() { "".to_string() } else { inner.to_string() };
             let (fst, mut reader, key) = open_wiiu_gm_fst(p)?;
-            wiiu_gm_fst_extract_dir(&fst, &mut reader, &inner, &dest_path, &key)
+            wiiu_gm_fst_extract_dir(&fst, &mut reader, &inner, &dest_path, &key, job)
         } else {
             let inner = if norm == "SI" || norm.starts_with("SI/") {
                 let s = norm.strip_prefix("SI").unwrap();
                 if s.is_empty() { "".to_string() } else { s.to_string() }
             } else {
-                dir_path.clone()
+                dir_path.to_string()
             };
             let (fst, mut reader, key) = open_wiiu_si_fst(p)?;
-            wiiu_fst_extract_dir(&fst, &mut reader, &inner, &dest_path, key.as_ref())
+            wiiu_fst_extract_dir(&fst, &mut reader, &inner, &dest_path, key.as_ref(), job)
         }
     } else if lower.ends_with(".scram") {
         let track = parse_scram_for_data_track(Path::new(path));
         if cdi_filesystem::is_cdi_disc(&track.bin_path, track.track_offset, track.user_data_offset, track.lba_offset, track.descramble) {
-            extract_tree!(cancel, open_cdi_fs(&track)?, &dir_path, &dest_path)
+            extract_tree!(job, open_cdi_fs(&track)?, dir_path, &dest_path)
         } else if pce_filesystem::is_pce_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-            extract_tree!(cancel, open_pce_fs(&track)?, &dir_path, &dest_path)
+            extract_tree!(job, open_pce_fs(&track)?, dir_path, &dest_path)
         } else if threedo_filesystem::is_threedo_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-            extract_tree!(cancel, open_threedo_fs(&track)?, &dir_path, &dest_path)
+            extract_tree!(job, open_threedo_fs(&track)?, dir_path, &dest_path)
         } else if udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-            extract_tree!(cancel, open_udf_fs(&track)?, &dir_path, &dest_path)
+            extract_tree!(job, open_udf_fs(&track)?, dir_path, &dest_path)
         } else if hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-            extract_tree!(cancel, open_hfs_fs(&track)?, &dir_path, &dest_path)
+            extract_tree!(job, open_hfs_fs(&track)?, dir_path, &dest_path)
         } else {
-            extract_tree!(cancel, IsoExtract { fs: &open_iso_fs(&track)?, ns }, &dir_path, &dest_path)
+            extract_tree!(job, IsoExtract { fs: &open_iso_fs(&track)?, ns }, dir_path, &dest_path)
         }
     } else if lower.ends_with(".sdram") {
         let file = File::open(path).map_err(|e| format!("Cannot open: {e}"))?;
-        extract_tree!(cancel, IsoExtract { fs: &ISO9660::new(SdramReader { file }).map_err(|e| format!("Invalid SDRAM image: {e}"))?, ns }, &dir_path, &dest_path)
+        extract_tree!(job, IsoExtract { fs: &ISO9660::new(SdramReader { file }).map_err(|e| format!("Invalid SDRAM image: {e}"))?, ns }, dir_path, &dest_path)
     } else if lower.ends_with(".sbram") {
         let file = File::open(path).map_err(|e| format!("Cannot open: {e}"))?;
-        extract_tree!(cancel, IsoExtract { fs: &ISO9660::new(SbramReader { file, lba_base: 0 }).map_err(|e| format!("Invalid SBRAM image: {e}"))?, ns }, &dir_path, &dest_path)
+        extract_tree!(job, IsoExtract { fs: &ISO9660::new(SbramReader { file, lba_base: 0 }).map_err(|e| format!("Invalid SBRAM image: {e}"))?, ns }, dir_path, &dest_path)
     } else if lower.ends_with(".mdx") {
         let path_obj = Path::new(path);
         let track = parse_mdx_as_data_track(path_obj);
         if track.user_data_offset > 0 {
             if cdi_filesystem::is_cdi_disc(&track.bin_path, track.track_offset, track.user_data_offset, track.lba_offset, track.descramble) {
-                extract_tree!(cancel, open_cdi_fs(&track)?, &dir_path, &dest_path)
+                extract_tree!(job, open_cdi_fs(&track)?, dir_path, &dest_path)
             } else if pce_filesystem::is_pce_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-                extract_tree!(cancel, open_pce_fs(&track)?, &dir_path, &dest_path)
+                extract_tree!(job, open_pce_fs(&track)?, dir_path, &dest_path)
             } else if threedo_filesystem::is_threedo_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-                extract_tree!(cancel, open_threedo_fs(&track)?, &dir_path, &dest_path)
+                extract_tree!(job, open_threedo_fs(&track)?, dir_path, &dest_path)
             } else if hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-                extract_tree!(cancel, open_hfs_fs(&track)?, &dir_path, &dest_path)
+                extract_tree!(job, open_hfs_fs(&track)?, dir_path, &dest_path)
             } else if udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-                extract_tree!(cancel, open_udf_fs(&track)?, &dir_path, &dest_path)
+                extract_tree!(job, open_udf_fs(&track)?, dir_path, &dest_path)
             } else {
-                extract_tree!(cancel, IsoExtract { fs: &open_iso_fs(&track)?, ns }, &dir_path, &dest_path)
+                extract_tree!(job, IsoExtract { fs: &open_iso_fs(&track)?, ns }, dir_path, &dest_path)
             }
         } else {
-            extract_tree!(cancel, IsoExtract { fs: &open_iso_fs_mdx(path_obj)?, ns }, &dir_path, &dest_path)
+            extract_tree!(job, IsoExtract { fs: &open_iso_fs_mdx(path_obj)?, ns }, dir_path, &dest_path)
         }
     } else {
         let path_obj = Path::new(path);
         let user_data_offset = detect_raw_sector_offset(path_obj).unwrap_or(0);
         if filesystem.as_deref() == Some("El Torito") {
-            return el_torito_extract_dir(&raw_data_track(path_obj), &dest_path);
+            return el_torito_extract_dir(&raw_data_track(path_obj), &dest_path, job);
         }
         if filesystem.as_deref() == Some("Path Table") {
             return Err("Path Table is a directory index; extract files via the ISO 9660 view".to_string());
         }
         if user_data_offset == 0 && matches!(filesystem.as_deref(), Some("FAT12") | Some("FAT16")) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            return extract_tree!(cancel, fat_filesystem::FatFs::new(file)?, &dir_path, &dest_path);
+            return extract_tree!(job, fat_filesystem::FatFs::new(file)?, dir_path, &dest_path);
         }
         if pce_filesystem::is_pce_disc(path_obj, 0, user_data_offset) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            return extract_tree!(cancel, pce_filesystem::PceFs::new(file, 0, user_data_offset)?, &dir_path, &dest_path);
+            return extract_tree!(job, pce_filesystem::PceFs::new(file, 0, user_data_offset)?, dir_path, &dest_path);
         }
         if threedo_filesystem::is_threedo_disc(path_obj, 0, user_data_offset) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
             let stride = threedo_filesystem::default_stride(user_data_offset);
-            return extract_tree!(cancel, threedo_filesystem::ThreeDOFs::new(file, 0, user_data_offset, stride)?, &dir_path, &dest_path);
+            return extract_tree!(job, threedo_filesystem::ThreeDOFs::new(file, 0, user_data_offset, stride)?, dir_path, &dest_path);
         }
         if fs_matches(&filesystem, "XDVDFS") && user_data_offset == 0 && xdvdfs_filesystem::is_xdvdfs_disc(path_obj, 0) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            return extract_tree!(cancel, xdvdfs_filesystem::XDVDFSFs::new(file, 0)?, &dir_path, &dest_path);
+            return extract_tree!(job, xdvdfs_filesystem::XDVDFSFs::new(file, 0)?, dir_path, &dest_path);
         }
         if fs_matches(&filesystem, "FATX") && user_data_offset == 0 && fatx_filesystem::is_fatx_image(path_obj) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            return extract_tree!(cancel, fatx_filesystem::FatxFs::new(file)?, &dir_path, &dest_path);
+            return extract_tree!(job, fatx_filesystem::FatxFs::new(file)?, dir_path, &dest_path);
         }
         if fs_matches_gcm(&filesystem) && user_data_offset == 0 {
             if let Ok(f) = File::open(path) {
                 if let Ok(part) = wii_partition::WiiPartReader::open(f) {
                     if let Ok(wfs) = gcm_filesystem::GcmFs::new(part, 0) {
-                        return extract_tree!(cancel, wfs, &dir_path, &dest_path);
+                        return extract_tree!(job, wfs, dir_path, &dest_path);
                     }
                 }
             }
             if gcm_filesystem::detect_gcm_disc(path_obj).is_some() {
                 let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-                return extract_tree!(cancel, gcm_filesystem::GcmFs::new(file, 0)?, &dir_path, &dest_path);
+                return extract_tree!(job, gcm_filesystem::GcmFs::new(file, 0)?, dir_path, &dest_path);
             }
         }
         if fs_matches_udf(&filesystem) && udf_filesystem::is_udf_disc(path_obj, 0, user_data_offset) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
             if let Ok(udf) = udf_filesystem::UdfFs::new(file, 0, user_data_offset) {
-                return extract_tree!(cancel, udf, &dir_path, &dest_path);
+                return extract_tree!(job, udf, dir_path, &dest_path);
             }
         }
         if fs_matches(&filesystem, "HFS") && hfs_filesystem::is_hfs_disc(path_obj, 0, user_data_offset) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            return extract_tree!(cancel, hfs_filesystem::HfsFs::new(file, 0, user_data_offset)?, &dir_path, &dest_path);
+            return extract_tree!(job, hfs_filesystem::HfsFs::new(file, 0, user_data_offset)?, dir_path, &dest_path);
         }
         if user_data_offset > 0 {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
             let reader = MultiTrackBinReader::single(file, 0, user_data_offset, RAW_SECTOR_SIZE, 0);
             let fs = ISO9660::new(reader).map_err(|e| format!("Invalid disc image: {e}"))?;
-            extract_tree!(cancel, IsoExtract { fs: &fs, ns }, &dir_path, &dest_path)
+            extract_tree!(job, IsoExtract { fs: &fs, ns }, dir_path, &dest_path)
         } else {
-            with_fs!(image_path, fs, extract_tree!(cancel, IsoExtract { fs: &fs, ns }, &dir_path, &dest_path))
+            with_fs!(path, fs, extract_tree!(job, IsoExtract { fs: &fs, ns }, dir_path, &dest_path))
         }
     }
 }
@@ -11517,11 +11597,11 @@ mod archive_tests {
             if *label == "zip" {
                 let mut a = zip_archive::ZipArchive::open(archive).unwrap();
                 listed = a.list_directory("/").unwrap();
-                a.extract_directory("/", extract_to.to_str().unwrap()).unwrap();
+                a.extract_directory("/", extract_to.to_str().unwrap(), &mut Default::default()).unwrap();
             } else {
                 let mut a = tar_archive::TarArchive::open(archive).unwrap();
                 listed = a.list_directory("/").unwrap();
-                a.extract_directory("/", extract_to.to_str().unwrap()).unwrap();
+                a.extract_directory("/", extract_to.to_str().unwrap(), &mut Default::default()).unwrap();
             }
 
             assert!(listed.iter().any(|e| e.name == "readme.txt"), "{label}: root listing");
@@ -11583,7 +11663,7 @@ mod container_tests {
 
         let out = std::env::temp_dir().join("dx_cab_out");
         let _ = fs::remove_dir_all(&out);
-        c.extract_directory("/", out.to_str().unwrap()).unwrap();
+        c.extract_directory("/", out.to_str().unwrap(), &mut Default::default()).unwrap();
         for e in root.iter().filter(|e| !e.is_dir) {
             let got = fs::read(out.join(&e.name)).unwrap();
             // A file spanning several MSZIP blocks only comes out at its declared
@@ -11607,7 +11687,7 @@ mod container_tests {
 
         let out = std::env::temp_dir().join("dx_vpk_out");
         let _ = fs::remove_dir_all(&out);
-        v.extract_directory("/", out.to_str().unwrap()).unwrap();
+        v.extract_directory("/", out.to_str().unwrap(), &mut Default::default()).unwrap();
         let mut count = 0;
         let mut stack = vec![out.clone()];
         while let Some(d) = stack.pop() {
@@ -11783,8 +11863,8 @@ mod convert_real_disc_tests {
         let iso = scratch("dx_from_cso.iso");
         convert(&cso, &iso, "raw");
 
-        fn names<T: ISO9660Reader>(fs: &ISO9660<T>) -> Vec<(String, u32)> {
-            let mut v: Vec<(String, u32)> = collect_entries(fs, "/", NameSpace::Iso, false)
+        fn names<T: ISO9660Reader>(fs: &ISO9660<T>) -> Vec<(String, u64)> {
+            let mut v: Vec<(String, u64)> = collect_entries(fs, "/", NameSpace::Iso, false)
                 .unwrap()
                 .into_iter()
                 .map(|e| (e.name, e.size))
@@ -11955,8 +12035,8 @@ mod chd_real_disc_tests {
         // The extracted cue must describe a disc our own reader can browse, and
         // it must list what the CHD lists. Comparing the two is the check that
         // the sector offsets and the mode are right, not just the byte count.
-        fn names<T: ISO9660Reader>(fs: &ISO9660<T>) -> Vec<(String, u32)> {
-            let mut v: Vec<(String, u32)> = collect_entries(fs, "/", NameSpace::Iso, false)
+        fn names<T: ISO9660Reader>(fs: &ISO9660<T>) -> Vec<(String, u64)> {
+            let mut v: Vec<(String, u64)> = collect_entries(fs, "/", NameSpace::Iso, false)
                 .unwrap()
                 .into_iter()
                 .map(|e| (e.name, e.size))

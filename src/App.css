@@ -1897,6 +1897,13 @@ th.col-save { text-align: left; white-space: nowrap; padding-left: 12px; }
 .extract-modal .modal-header {
   padding: 14px 18px;
 }
+.extract-modal--failed { max-width: 640px; }
+.extract-failure {
+  display: flex; flex-direction: column; gap: 2px; text-align: start;
+  padding: 5px 10px; font-size: 12px; border-bottom: 1px solid var(--border); user-select: text;
+}
+.extract-failure:last-child { border-bottom: none; }
+.extract-failure-reason { color: var(--text-muted); word-break: break-word; }
 .extract-modal .modal-footer {
   justify-content: center;
   border-top: none;

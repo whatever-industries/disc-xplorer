@@ -1,8 +1,8 @@
 use super::*;
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -26,9 +26,9 @@ fn archives_reject_collisions_before_writing_any_files() {
             fs::write(output.join("sentinel"), b"keep me").unwrap();
             let input = fixtures.join(format!("{name}.{kind}"));
             let result = if kind == "zip" {
-                zip_archive::ZipArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap())
+                zip_archive::ZipArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap(), &mut Default::default())
             } else {
-                tar_archive::TarArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap())
+                tar_archive::TarArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap(), &mut Default::default())
             };
             assert!(result.unwrap_err().contains("conflicting destination names"), "{name}.{kind}");
             assert_eq!(fs::read_dir(&output).unwrap().count(), 1, "nothing written for {name}.{kind}");
@@ -45,9 +45,9 @@ fn archives_still_extract_distinct_files_and_subdirectories() {
         let output = scratch.0.join("out");
         let input = fixtures.join(format!("control.{kind}"));
         if kind == "zip" {
-            zip_archive::ZipArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap()).unwrap();
+            zip_archive::ZipArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap(), &mut Default::default()).unwrap();
         } else {
-            tar_archive::TarArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap()).unwrap();
+            tar_archive::TarArchive::open(&input).unwrap().extract_directory("/", output.to_str().unwrap(), &mut Default::default()).unwrap();
         }
         assert_eq!(fs::read(output.join("first.txt")).unwrap(), b"first source file");
         assert_eq!(fs::read(output.join("dir/second.txt")).unwrap(), b"second source file");
@@ -83,7 +83,7 @@ fn disc_walker_preflights_nested_collisions_before_writing() {
     ] {
         let scratch = Scratch::new();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let error = extract_dir_tree(Tree(entries), &cancel, "/", scratch.0.to_str().unwrap()).unwrap_err();
+        let error = extract_dir_tree(Tree(entries), &mut ExtractJob::new(cancel.clone()), "/", scratch.0.to_str().unwrap()).unwrap_err();
         assert!(error.contains("conflicting destination names"));
         assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
     }
@@ -94,12 +94,12 @@ fn disc_walker_keeps_separate_directories_and_checks_cancellation() {
     let scratch = Scratch::new();
     let tree = || Tree(vec![("/.", true), ("/..", true), ("/a", true), ("/a/file", false), ("/b", true), ("/b/file", false)]);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    extract_dir_tree(tree(), &cancel, "/", scratch.0.to_str().unwrap()).unwrap();
+    extract_dir_tree(tree(), &mut ExtractJob::new(cancel.clone()), "/", scratch.0.to_str().unwrap()).unwrap();
     assert_eq!(fs::read(scratch.0.join("a/file")).unwrap(), b"/a/file");
     assert_eq!(fs::read(scratch.0.join("b/file")).unwrap(), b"/b/file");
     let cancelled = scratch.0.join("cancelled");
     cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(extract_dir_tree(tree(), &cancel, "/", cancelled.to_str().unwrap()).unwrap_err(), "__cancelled__");
+    assert_eq!(extract_dir_tree(tree(), &mut ExtractJob::new(cancel.clone()), "/", cancelled.to_str().unwrap()).unwrap_err(), "__cancelled__");
     assert!(!cancelled.join("a/file").exists());
 }
 
@@ -136,7 +136,7 @@ fn real_hfs_tree_preserves_every_file() {
     let scratch = Scratch::new();
     let out = scratch.0.join("out");
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    extract_dir_tree(open_hfs_fs(&track).unwrap(), &cancel, "/", out.to_str().unwrap()).unwrap();
+    extract_dir_tree(open_hfs_fs(&track).unwrap(), &mut ExtractJob::new(cancel.clone()), "/", out.to_str().unwrap()).unwrap();
     verify_tree(&mut open_hfs_fs(&track).unwrap(), &out, &scratch.0.join("reference"));
 }
 
@@ -154,6 +154,6 @@ fn real_nds_tree_preserves_every_file() {
     let scratch = Scratch::new();
     let out = scratch.0.join("out");
     let mut reader = nitro_filesystem::NitroFs::open(Path::new(&image)).unwrap();
-    reader.extract_directory("/", out.to_str().unwrap()).unwrap();
+    reader.extract_directory("/", out.to_str().unwrap(), &mut Default::default()).unwrap();
     verify_tree(&mut NitroReader(reader), &out, &scratch.0.join("reference"));
 }

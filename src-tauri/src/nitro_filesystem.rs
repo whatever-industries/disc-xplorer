@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::DiscEntry;
@@ -266,8 +266,8 @@ impl NitroFs {
                 name: name.clone(),
                 is_dir: false,
                 lba: self.fat.get(*fid as usize).map(|f| f.0 / 2048).unwrap_or(0),
-                size: size.min(u32::MAX as u64) as u32,
-                size_bytes: size.min(u32::MAX as u64) as u32,
+                size,
+                size_bytes: size,
                 modified: String::new(),
                 deleted: false,
                 is_xa: false,
@@ -306,7 +306,7 @@ impl NitroFs {
             .map_err(|e| format!("Write error: {e}"))
     }
 
-    pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str) -> Result<(), String> {
+    pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str, job: &mut crate::ExtractJob) -> Result<(), String> {
         let root = self
             .resolve(dir_path)
             .ok_or_else(|| format!("Not found: {dir_path}"))?;
@@ -315,8 +315,8 @@ impl NitroFs {
         // Walk with an explicit stack; a malformed ROM could otherwise describe a
         // cycle and recurse forever.
         let mut seen = std::collections::BTreeSet::new();
-        let mut stack = vec![(root, dest_path.to_string())];
-        while let Some((id, dest)) = stack.pop() {
+        let mut stack = vec![(root, dest_path.to_string(), dir_path.trim_end_matches('/').to_string())];
+        while let Some((id, dest, base)) = stack.pop() {
             if !seen.insert(id) {
                 continue;
             }
@@ -334,15 +334,17 @@ impl NitroFs {
                 let Some(c) = self.dirs.get(&child) else { continue };
                 let out = format!("{dest}/{}", crate::sanitize_component(&c.name));
                 std::fs::create_dir_all(&out).map_err(|e| format!("Cannot create directory: {e}"))?;
-                stack.push((child, out));
+                stack.push((child, out, format!("{base}/{}", c.name)));
             }
             for (name, fid) in files {
                 let out = format!("{dest}/{}", crate::sanitize_component(&name));
-                let bytes = self.read_file(fid)?;
-                File::create(&out)
-                    .map_err(|e| format!("Cannot create file: {e}"))?
-                    .write_all(&bytes)
-                    .map_err(|e| format!("Write error: {e}"))?;
+                let src = format!("{base}/{name}");
+                job.file(&src, || {
+                    let bytes = self.read_file(fid)?;
+                    crate::entry_tools::write_to_path(&out, |w| {
+                        w.write_all(&bytes).map_err(|e| format!("Write error: {e}"))
+                    })
+                })?;
             }
         }
         Ok(())
@@ -479,7 +481,7 @@ mod tests {
         let (p, contents) = synth(&d);
         let mut fs = NitroFs::open(&p).unwrap();
         let dest = d.join("out");
-        fs.extract_directory("/", dest.to_str().unwrap()).unwrap();
+        fs.extract_directory("/", dest.to_str().unwrap(), &mut Default::default()).unwrap();
         assert_eq!(std::fs::read(dest.join("banner.bin")).unwrap(), contents[0]);
         assert_eq!(std::fs::read(dest.join("data/level1.bin")).unwrap(), contents[1]);
         assert_eq!(std::fs::read(dest.join("data/sub/deep.bin")).unwrap(), contents[2]);

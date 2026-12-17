@@ -297,9 +297,9 @@ mod tests {
         let temp = Temp::new();
         let fs = volume.open(path).unwrap();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        extract_dir_tree(IsoExtract { fs: &fs, ns: NameSpace::Iso }, &cancel, "/", &temp.0.to_string_lossy()).unwrap();
+        extract_dir_tree(IsoExtract { fs: &fs, ns: NameSpace::Iso }, &mut ExtractJob::new(cancel.clone()), "/", &temp.0.to_string_lossy()).unwrap();
         for (entry, (relative, size)) in entries.iter().zip(expected) {
-            assert_eq!(entry.size, size);
+            assert_eq!(entry.size, size as u64);
             assert_eq!(entry.lba as u64, relative + volume.base / BLOCK);
             let mut raw = File::open(path).unwrap();
             raw.seek(SeekFrom::Start(volume.base + relative * BLOCK)).unwrap();

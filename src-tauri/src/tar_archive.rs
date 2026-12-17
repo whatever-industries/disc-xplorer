@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::DiscEntry;
@@ -313,8 +313,8 @@ impl TarArchive {
                 name: name.to_string(),
                 is_dir: false,
                 lba: 0,
-                size: e.size.min(u32::MAX as u64) as u32,
-                size_bytes: e.size.min(u32::MAX as u64) as u32,
+                size: e.size,
+                size_bytes: e.size,
                 modified: e.modified.clone(),
                 deleted: false,
                 is_xa: false,
@@ -343,7 +343,7 @@ impl TarArchive {
             .map_err(|e| format!("Write error: {e}"))
     }
 
-    pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str) -> Result<(), String> {
+    pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str, job: &mut crate::ExtractJob) -> Result<(), String> {
         let base = normalise(dir_path).unwrap_or_default();
         let prefix = if base.is_empty() { "/".to_string() } else { format!("{base}/") };
 
@@ -371,11 +371,12 @@ impl TarArchive {
             if let Some(parent) = Path::new(&out).parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory: {e}"))?;
             }
-            let bytes = self.read_at(offset, size as usize)?;
-            File::create(&out)
-                .map_err(|e| format!("Cannot create file: {e}"))?
-                .write_all(&bytes)
-                .map_err(|e| format!("Write error: {e}"))?;
+            job.file(&key, || {
+                let bytes = self.read_at(offset, size as usize)?;
+                crate::entry_tools::write_to_path(&out, |w| {
+                    w.write_all(&bytes).map_err(|e| format!("Write error: {e}"))
+                })
+            })?;
         }
         Ok(())
     }

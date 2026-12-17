@@ -121,8 +121,7 @@ impl CdiFs {
                     &mut self.file, self.track_offset, self.lba_offset, e.lba as u64, self.descramble,
                 ) {
                     if (p[2] & 0x60) != 0 {
-                        let sectors = (e.size_bytes as u64).div_ceil(BLOCK_SIZE as u64);
-                        let sz = (sectors * 2336).min(u32::MAX as u64) as u32;
+                        let sz = e.size_bytes.div_ceil(BLOCK_SIZE as u64) * 2336;
                         e.size = sz;
                         e.size_bytes = sz;
                     }
@@ -140,7 +139,7 @@ impl CdiFs {
         let (lba, size) = self.find_file(file_path)?;
 
 
-        let num_blocks = (size as u64 + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+        let num_blocks = (size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
 
         // CD-i streaming files (audio/video) use Mode 2 sectors whose payload is
         // 2336 bytes — extracting only the 2048 logical bytes truncates them.
@@ -167,7 +166,7 @@ impl CdiFs {
             return Ok(());
         }
 
-        let mut remaining = size as u64;
+        let mut remaining = size;
         for i in 0..num_blocks {
             let buf = read_block(
                 &mut self.file,
@@ -207,7 +206,7 @@ impl CdiFs {
         Ok(lba)
     }
 
-    fn find_file(&mut self, path: &str) -> Result<(u32, u32), String> {
+    fn find_file(&mut self, path: &str) -> Result<(u32, u64), String> {
         let (dir_path, file_name) = match path.rfind('/') {
             Some(i) => (&path[..i], &path[i + 1..]),
             None => ("", path),
@@ -397,8 +396,8 @@ fn parse_dir_records(buf: &[u8; BLOCK_SIZE]) -> Result<Vec<DiscEntry>, String> {
             name,
             is_dir,
             lba: file_lba,
-            size: if is_dir { 0 } else { file_size },
-            size_bytes: file_size,
+            size: if is_dir { 0 } else { file_size.into() },
+            size_bytes: file_size.into(),
             modified,
         });
     }

@@ -237,6 +237,8 @@
   "File content": "Contenuto del file",
   "Filesystems": "File system",
   "Finished": "Finito",
+  "Finished with errors": "Completato con errori",
+  "Files that could not be extracted: {0}": "File che non è stato possibile estrarre: {0}",
   "Finishing": "Finitura",
   "First (Home)": "Primo (Casa)",
   "Folder already exists. Choose another image name or location.": "La cartella esiste già. Scegli un altro nome o posizione per l'immagine.",

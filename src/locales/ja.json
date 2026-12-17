@@ -237,6 +237,8 @@
   "File content": "ファイル内容",
   "Filesystems": "ファイルシステム",
   "Finished": "完成",
+  "Finished with errors": "完了しましたがエラーがあります",
+  "Files that could not be extracted: {0}": "抽出できなかったファイル: {0}",
   "Finishing": "仕上げ",
   "First (Home)": "ファースト(ホーム)",
   "Folder already exists. Choose another image name or location.": "フォルダーは既に存在します。別のイメージ名または場所を選択してください。",

@@ -306,13 +306,14 @@ impl<F: Read + Seek> FatxFs<F> {
         chain
     }
 
-    fn read_cluster(&mut self, part: &Partition, cluster: u32) -> Result<Vec<u8>, String> {
+    // Returns the cluster and how many of its bytes the image actually holds.
+    fn read_cluster(&mut self, part: &Partition, cluster: u32) -> Result<(Vec<u8>, usize), String> {
         let offset = part.cluster_to_physical(cluster);
         self.file
             .seek(SeekFrom::Start(offset))
             .map_err(|e| format!("Seek error: {e}"))?;
         let mut buf = vec![0u8; part.bytes_per_cluster as usize];
-        // Tolerate a short final cluster on truncated images by zero-filling.
+        // Short at the end of a truncated image: fine for a directory, not for a file.
         let mut filled = 0usize;
         while filled < buf.len() {
             match self.file.read(&mut buf[filled..]) {
@@ -321,7 +322,7 @@ impl<F: Read + Seek> FatxFs<F> {
                 Err(e) => return Err(format!("Read error: {e}")),
             }
         }
-        Ok(buf)
+        Ok((buf, filled))
     }
 
     // Read every directory entry across a directory's cluster chain.
@@ -330,7 +331,7 @@ impl<F: Read + Seek> FatxFs<F> {
         let per_cluster = (part.bytes_per_cluster / DIRENT_SIZE) as usize;
         let mut out = Vec::new();
         for cl in chain {
-            let data = self.read_cluster(part, cl)?;
+            let (data, _) = self.read_cluster(part, cl)?;
             let mut hit_end = false;
             for i in 0..per_cluster {
                 let off = i * DIRENT_SIZE as usize;
@@ -446,8 +447,8 @@ impl<F: Read + Seek> FatxFs<F> {
                 name: e.name,
                 is_dir: e.is_dir,
                 lba: e.first_cluster,
-                size: if e.is_dir { 0 } else { e.size },
-                size_bytes: e.size,
+                size: if e.is_dir { 0 } else { e.size.into() },
+                size_bytes: e.size.into(),
                 modified: e.modified,
             })
             .collect())
@@ -489,11 +490,16 @@ impl<F: Read + Seek> FatxFs<F> {
             if remaining == 0 {
                 break;
             }
-            let data = self.read_cluster(part, cl)?;
+            let (data, available) = self.read_cluster(part, cl)?;
             let n = remaining.min(part.bytes_per_cluster) as usize;
-            out.write_all(&data[..n.min(data.len())])
-                .map_err(|e| format!("Write error: {e}"))?;
-            remaining = remaining.saturating_sub(part.bytes_per_cluster);
+            if available < n {
+                return Err(format!("Read error: the image ends inside this file ({remaining} bytes missing or incomplete)"));
+            }
+            out.write_all(&data[..n]).map_err(|e| format!("Write error: {e}"))?;
+            remaining -= n as u64;
+        }
+        if remaining > 0 {
+            return Err(format!("Read error: the cluster chain ends {remaining} bytes before the end of this file"));
         }
         Ok(())
     }
@@ -618,6 +624,17 @@ mod tests {
         fs.extract_file("/SUB/INNER.BIN", dest2.to_str().unwrap()).unwrap();
         assert_eq!(std::fs::read(&dest2).unwrap(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
         let _ = std::fs::remove_file(&dest2);
+    }
+
+    #[test]
+    fn short_chains_and_truncated_images_are_errors() {
+        let copy = |img: Vec<u8>, path: &str| FatxFs::new(Cursor::new(img)).unwrap().copy_file_to(path, &mut Vec::new());
+        let mut img = build_image();
+        img[0x2000 + 0x30..0x2000 + 0x34].copy_from_slice(&600u32.to_le_bytes()); // HELLO.TXT, one cluster
+        assert!(copy(img, "/HELLO.TXT").unwrap_err().contains("cluster chain ends 88 bytes"));
+        let mut img = build_image();
+        img.truncate(0x2000 + 512 * 3 + 2); // halfway into INNER.BIN
+        assert!(copy(img, "/SUB/INNER.BIN").unwrap_err().contains("image ends inside this file"));
     }
 
     #[test]

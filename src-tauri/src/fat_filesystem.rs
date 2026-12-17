@@ -144,11 +144,12 @@ impl<F: Read + Seek> FatFs<F> {
         chain
     }
 
-    fn read_cluster(&mut self, cl: u32) -> Result<Vec<u8>, String> {
+    // Returns the cluster and how many of its bytes the image actually holds.
+    fn read_cluster(&mut self, cl: u32) -> Result<(Vec<u8>, usize), String> {
         let off = self.data_start + (cl as u64 - 2) * self.bytes_per_cluster();
         let mut buf = vec![0u8; self.bytes_per_cluster() as usize];
         self.file.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
-        // Tolerate a short read at the end of a truncated image.
+        // Short at the end of a truncated image: fine for a directory, not for a file.
         let mut filled = 0;
         while filled < buf.len() {
             match self.file.read(&mut buf[filled..]) {
@@ -157,7 +158,7 @@ impl<F: Read + Seek> FatFs<F> {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        Ok(buf)
+        Ok((buf, filled))
     }
 
     // Raw bytes of a directory: the fixed root region, or a cluster chain.
@@ -176,7 +177,7 @@ impl<F: Read + Seek> FatFs<F> {
         };
         let mut out = Vec::new();
         for cl in chain {
-            out.extend_from_slice(&self.read_cluster(cl)?);
+            out.extend_from_slice(&self.read_cluster(cl)?.0);
         }
         Ok(out)
     }
@@ -305,8 +306,8 @@ impl<F: Read + Seek> FatFs<F> {
                 name: e.name,
                 is_dir: e.is_dir,
                 lba: e.first_cluster,
-                size: if e.is_dir { 0 } else { e.size },
-                size_bytes: e.size,
+                size: if e.is_dir { 0 } else { e.size.into() },
+                size_bytes: e.size.into(),
                 modified: e.modified,
                 deleted: e.deleted,
             })
@@ -339,10 +340,16 @@ impl<F: Read + Seek> FatFs<F> {
             if remaining == 0 {
                 break;
             }
-            let data = self.read_cluster(cl)?;
+            let (data, available) = self.read_cluster(cl)?;
             let n = remaining.min(self.bytes_per_cluster()) as usize;
-            out.write_all(&data[..n.min(data.len())]).map_err(|e| format!("Write error: {e}"))?;
-            remaining = remaining.saturating_sub(self.bytes_per_cluster());
+            if available < n {
+                return Err(format!("Read error: the image ends inside this file ({remaining} bytes missing or incomplete)"));
+            }
+            out.write_all(&data[..n]).map_err(|e| format!("Write error: {e}"))?;
+            remaining -= n as u64;
+        }
+        if remaining > 0 {
+            return Err(format!("Read error: the cluster chain ends {remaining} bytes before the end of this file"));
         }
         Ok(())
     }

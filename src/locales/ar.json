@@ -237,6 +237,8 @@
   "File content": "محتوى الملف",
   "Filesystems": "أنظمة الملفات",
   "Finished": "انتهى",
+  "Finished with errors": "انتهى مع وجود أخطاء",
+  "Files that could not be extracted: {0}": "الملفات التي تعذر استخراجها: {0}",
   "Finishing": "التشطيب",
   "First (Home)": "الأول (المنزل)",
   "Folder already exists. Choose another image name or location.": "المجلد موجود بالفعل. اختر اسمًا أو موقعًا آخر للصورة.",

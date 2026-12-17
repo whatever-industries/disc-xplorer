@@ -5,7 +5,7 @@ const { test } = require('node:test');
 const root = require('node:path').resolve(__dirname, '..');
 const ts = require(root + '/node_modules/typescript');
 const source = ts.createSourceFile('App.tsx', fs.readFileSync(root + '/src/App.tsx', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const wanted = new Set(['distinctFilesystems', 'safeFileName', 'scanBx', 'scanBatch', 'startBx', 'startBatch', 'clearBx', 'clearBatch', 'extractOneDisc']);
+const wanted = new Set(['distinctFilesystems', 'safeFileName', 'scanBx', 'scanBatch', 'startBx', 'startBatch', 'clearBx', 'clearBatch', 'extractOneDisc', 'addReport']);
 const parts = [];
 function visit(node) {
     if (ts.isFunctionDeclaration(node) && wanted.has(node.name?.text))
@@ -15,7 +15,7 @@ function visit(node) {
     ts.forEachChild(node, visit);
 }
 visit(source);
-assert.equal(parts.length, 10);
+assert.equal(parts.length, 11);
 const js = ts.transpileModule(parts.join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
 // Load the actual component functions without opening Tauri or a native window.
 // Only IPC, React setters and storage are stubbed; production logic runs unchanged.
@@ -207,4 +207,14 @@ test('conversion starts the current plan after scanning completes', async () => 
     await h.c.startBatch();
     assert.equal(h.state.jobs.length, 1);
     assert.equal(h.state.jobs[0].outPath, '/new/disc.iso');
+});
+test('a disc with unreadable files is finished, then reported as a failure', async () => {
+    const h = harness([disc('damaged', { audio_tracks: [2] }), disc('good')]);
+    h.c.invoke = async (cmd, args) => { h.calls.push({ cmd, args });
+        return cmd === 'save_directory' && args.imagePath.endsWith('damaged') ? { failed: [{ path: '/x.bin', error: 'Read error' }], failed_count: 1 } : null; };
+    await h.c.startBx();
+    assert.deepEqual(h.calls.map(x => x.cmd), ['disc_cdtext', 'save_directory', 'save_audio_track', 'save_directory']);
+    assert.equal(h.state.BxSummary.failed, true);
+    assert.match(h.state.BxLog.join('\n'), /damaged — .*could not be extracted: 1 — \/x\.bin: Read error/);
+    assert.match(h.state.BxLog.join('\n'), /good — extracted/);
 });

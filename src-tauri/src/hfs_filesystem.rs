@@ -11,6 +11,7 @@ const RAW_SECTOR: u64 = 2352;
 const UD_PER_SECTOR: u64 = 2048;
 const DEV_BLOCK: u64 = 512;       // Apple partition map block size
 const HFS_ROOT_CNID: u32 = 2;    // CNID of the root directory in HFS
+const HFS_CATALOG_CNID: u32 = 4; // CNID of the catalog file itself
 
 // ── Low-level read ────────────────────────────────────────────────────────────
 
@@ -212,6 +213,18 @@ fn bt_record(node: &[u8], i: usize) -> &[u8] {
     &node[s..e.min(node.len())]
 }
 
+// (file ID, first allocation block covered) → that record's extents.
+type OverflowMap = std::collections::HashMap<(u32, u64), Vec<(u64, u64)>>;
+
+// An extent record: three (start, count) pairs of allocation blocks, where a
+// count of zero is an unused slot.
+fn extent_record(b: &[u8]) -> Vec<(u64, u64)> {
+    (0..3)
+        .map(|i| (u16_be(b, i * 4) as u64, u16_be(b, i * 4 + 2) as u64))
+        .filter(|&(_, count)| count > 0)
+        .collect()
+}
+
 // ── HFS filesystem struct ─────────────────────────────────────────────────────
 
 pub struct HfsFs {
@@ -228,6 +241,10 @@ pub struct HfsFs {
 
     // Catalog B-tree
     cat_ext: Vec<(u64, u64)>, // [(abs_alloc_block_start, count)]
+    // Extents overflow B-tree: where files in more than three pieces keep the rest.
+    // The map is read on first use; most discs have no such file.
+    xt_ext: Vec<(u64, u64)>,
+    overflow: Option<OverflowMap>,
     node_sz: u64,
     first_leaf: u32,
 
@@ -280,14 +297,10 @@ impl HfsFs {
         let volume_name = decode_mac(&volume_name_raw, encoding);
 
         // Catalog file extents at MDB offset 0x96 (3 × 4 bytes: u16 start + u16 count)
-        let mut cat_ext: Vec<(u64, u64)> = Vec::new();
-        for i in 0..3usize {
-            let start = u16_be(&buf, 0x96 + i * 4) as u64;
-            let count = u16_be(&buf, 0x98 + i * 4) as u64;
-            if count > 0 {
-                cat_ext.push((start, count));
-            }
-        }
+        let cat_ext = extent_record(&buf[0x96..]);
+        let cat_size = u32_be(&buf, 0x92) as u64;
+        // Extents overflow file: same layout at 0x86.
+        let xt_ext = extent_record(&buf[0x86..]);
         if cat_ext.is_empty() {
             return Err("Catalog file has no extents".to_string());
         }
@@ -320,10 +333,18 @@ impl HfsFs {
             al_blk_sz,
             dev_per_ab,
             cat_ext,
+            xt_ext,
+            overflow: None,
             node_sz,
             first_leaf,
             volume_name,
         };
+
+        // The catalog itself can be in more than three pieces. Without the rest,
+        // folders listed there are unreachable, but the others still work.
+        if let Ok(all) = fs.all_extents(HFS_CATALOG_CNID, fs.cat_ext.clone(), cat_size) {
+            fs.cat_ext = all;
+        }
 
         // Now that the catalog is reachable, determine the real text encoding and
         // re-decode the volume name with it.
@@ -394,16 +415,63 @@ impl HfsFs {
 
     // Map byte offset within the catalog file to user-data byte position.
     fn catalog_ud(&self, file_offset: u64) -> u64 {
-        let ab_idx = file_offset / self.al_blk_sz;
-        let within = file_offset % self.al_blk_sz;
-        let mut local = 0u64;
-        for &(start, count) in &self.cat_ext {
-            if ab_idx < local + count {
-                return self.ab_to_ud(start + ab_idx - local) + within;
+        self.extent_ud(&self.cat_ext, file_offset).unwrap_or(0) // should not be missing
+    }
+
+    // Map a byte offset within a file made of `extents` to a user-data position.
+    fn extent_ud(&self, extents: &[(u64, u64)], file_offset: u64) -> Option<u64> {
+        let mut block = file_offset / self.al_blk_sz;
+        for &(start, count) in extents {
+            if block < count {
+                return Some(self.ab_to_ud(start + block) + file_offset % self.al_blk_sz);
             }
-            local += count;
+            block -= count;
         }
-        0 // should not reach
+        None
+    }
+
+    // ── Extents overflow ──────────────────────────────────────────────────────
+
+    // Every data-fork record of the extents overflow B-tree, keyed by file ID and
+    // the fork's allocation block at which the record takes over.
+    fn read_overflow(&mut self) -> Result<OverflowMap, String> {
+        const BAD: &str = "Invalid HFS extents overflow file.";
+        let mut map = OverflowMap::new();
+        let mut node = vec![0u8; 512];
+        let read = |fs: &mut Self, number: u32, node: &mut Vec<u8>| -> Result<(), String> {
+            let ud = fs.extent_ud(&fs.xt_ext, number as u64 * 512).ok_or(BAD)?;
+            read_ud(&mut fs.file, fs.track_offset, fs.user_data_offset, ud, node)
+        };
+        read(self, 0, &mut node)?;
+        let mut next = u32_be(&node, 14 + 10); // first leaf, in the header record
+        let mut visited = std::collections::HashSet::new();
+        while next != 0 {
+            if !visited.insert(next) { return Err(BAD.into()); }
+            read(self, next, &mut node)?;
+            for i in 0..u16_be(&node, 10) as usize {
+                if 2 * (i + 2) > node.len() { return Err(BAD.into()); }
+                // Key: length 7, fork type (0 data, 0xFF resource), file ID, start block.
+                let Some(rec) = node.get(bt_entry(&node, i)..bt_entry(&node, i + 1)) else { return Err(BAD.into()) };
+                if rec.len() < 20 || rec[0] != 7 || rec[1] != 0 { continue; }
+                map.insert((u32_be(rec, 2), u16_be(rec, 6) as u64), extent_record(&rec[8..]));
+            }
+            next = u32_be(&node, 0);
+        }
+        Ok(map)
+    }
+
+    // A data fork's extents, completed from the overflow file when the three in
+    // its own record do not cover `length` bytes. Never returns a partial map.
+    fn all_extents(&mut self, cnid: u32, mut extents: Vec<(u64, u64)>, length: u64) -> Result<Vec<(u64, u64)>, String> {
+        loop {
+            let blocks: u64 = extents.iter().map(|e| e.1).sum();
+            if blocks * self.al_blk_sz >= length { return Ok(extents); }
+            if self.overflow.is_none() { self.overflow = Some(self.read_overflow()?); }
+            match self.overflow.as_ref().and_then(|map| map.get(&(cnid, blocks))) {
+                Some(more) if !more.is_empty() => extents.extend(more),
+                _ => return Err("Incomplete HFS allocation map.".into()),
+            }
+        }
     }
 
     // ── B-tree node read ──────────────────────────────────────────────────────
@@ -489,8 +557,8 @@ impl HfsFs {
                             name,
                             is_dir: false,
                             lba: cnid,
-                            size: lgl_len,
-                            size_bytes: lgl_len,
+                            size: lgl_len.into(),
+                            size_bytes: lgl_len.into(),
                             modified: mac_date(mod_date),
                         }
                     }
@@ -644,15 +712,11 @@ impl HfsFs {
                 let length = u32_be(data,26) as u64;
                 let mut remaining = length;
                 let mut ranges = Vec::new();
-                for e in 0..3 {
-                    let start = u16_be(data,74+e*4) as u64;
-                    let count = u16_be(data,76+e*4) as u64;
+                // Refuses a partial map rather than inventing a final sector.
+                for (start, count) in self.all_extents(u32_be(data, 20), extent_record(&data[74..]), length)? {
                     let len = remaining.min(count * self.al_blk_sz);
                     if len > 0 { ranges.push((self.ab_to_ud(start),len)); remaining -= len; }
                 }
-                // Extents-overflow records are not implemented by this reader.
-                // Refuse a partial map rather than inventing a final sector.
-                if remaining != 0 { return Err("Incomplete HFS allocation map.".into()); }
                 return crate::entry_tools::Location::from_track_bytes(false,length,ranges,UD_PER_SECTOR);
             }
             node_num = u32_be(&node,0);
@@ -693,13 +757,9 @@ impl HfsFs {
 
                 let lgl_len = u32_be(data, 26);
                 // Data fork extents: 3 × (u16 start, u16 count) at data offset 74
-                let mut exts: Vec<(u64, u64)> = Vec::new();
-                for e in 0..3usize {
-                    let s = u16_be(data, 74 + e * 4) as u64;
-                    let c = u16_be(data, 76 + e * 4) as u64;
-                    if c > 0 { exts.push((s, c)); }
-                }
-                return Ok((lgl_len, exts));
+                let first = extent_record(&data[74..]);
+                let cnid = u32_be(data, 20);
+                return Ok((lgl_len, self.all_extents(cnid, first, lgl_len as u64)?));
             }
             if stop { break; }
             node_num = flink;

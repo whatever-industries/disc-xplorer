@@ -250,8 +250,8 @@ impl ZArchive {
                     name,
                     is_dir,
                     lba: 0,
-                    size: size.min(u32::MAX as u64) as u32,
-                    size_bytes: size.min(u32::MAX as u64) as u32,
+                    size,
+                    size_bytes: size,
                     modified: String::new(),
                     deleted: false,
                     is_xa: false,
@@ -333,7 +333,7 @@ impl ZArchive {
         self.write_range(offset, size, out)
     }
 
-    pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str) -> Result<(), String> {
+    pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str, job: &mut crate::ExtractJob) -> Result<(), String> {
         let idx = self
             .resolve(dir_path)
             .ok_or_else(|| format!("Not found: {dir_path}"))?;
@@ -364,9 +364,9 @@ impl ZArchive {
                         stack.push((i, child_dest, child_src));
                     }
                     Node::File { offset, size, .. } => {
-                        let mut out = File::create(&child_dest)
-                            .map_err(|e| format!("Cannot create file: {e}"))?;
-                        self.write_range(offset, size, &mut out)?;
+                        job.file(&child_src, || {
+                            crate::entry_tools::write_to_path(&child_dest, |out| self.write_range(offset, size, out))
+                        })?;
                     }
                 }
             }
@@ -583,7 +583,7 @@ mod tests {
         let mut z = ZArchive::open(&p).unwrap();
 
         let dest = d.join("out");
-        z.extract_directory("/", dest.to_str().unwrap()).unwrap();
+        z.extract_directory("/", dest.to_str().unwrap(), &mut Default::default()).unwrap();
         assert_eq!(std::fs::read(dest.join("hello.txt")).unwrap(), hello);
         assert_eq!(std::fs::read(dest.join("content/big.bin")).unwrap(), big);
         let _ = std::fs::remove_dir_all(&d);

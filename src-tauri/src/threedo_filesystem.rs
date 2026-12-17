@@ -524,8 +524,8 @@ impl<F: Read + Seek> ThreeDOFs<F> {
                 name: e.name,
                 is_dir,
                 lba: e.lba,
-                size: if is_dir { 0 } else { e.byte_count },
-                size_bytes: e.byte_count,
+                size: if is_dir { 0 } else { e.byte_count.into() },
+                size_bytes: e.byte_count.into(),
                 modified: String::new(),
             }
         }).collect())

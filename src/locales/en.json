@@ -237,6 +237,8 @@
   "File content": "File content",
   "Filesystems": "Filesystems",
   "Finished": "Finished",
+  "Finished with errors": "Finished with errors",
+  "Files that could not be extracted: {0}": "Files that could not be extracted: {0}",
   "Finishing": "Finishing",
   "First (Home)": "First (Home)",
   "Folder already exists. Choose another image name or location.": "Folder already exists. Choose another image name or location.",

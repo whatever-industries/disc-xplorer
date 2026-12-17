@@ -239,8 +239,8 @@ impl<F: Read + Seek> XDVDFSFs<F> {
             name: e.name,
             is_dir: e.is_dir,
             lba: e.sector,
-            size: if e.is_dir { 0 } else { e.size },
-            size_bytes: e.size,
+            size: if e.is_dir { 0 } else { e.size.into() },
+            size_bytes: e.size.into(),
             modified: String::new(),
         }).collect())
     }

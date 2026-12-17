@@ -10,21 +10,38 @@ use std::time::{Duration, Instant};
 
 // Open destinations lazily: lookup/read failures must not truncate an existing
 // file before the old extraction path would have opened it. Empty files still
-// get created after a successful copy.
+// get created after a successful copy. A copy that fails partway is removed: a
+// truncated file under its real name looks like a good one.
 pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<(), String> {
-    struct LazyFile<'a> { path: &'a str, file: Option<File> }
+    struct LazyFile<'a> { path: &'a str, file: Option<File>, failed: Option<String> }
     impl LazyFile<'_> {
         fn open(&mut self) -> io::Result<&mut File> {
-            if self.file.is_none() { self.file = Some(File::create(self.path)?); }
+            if self.file.is_none() {
+                self.file = Some(File::create(self.path).inspect_err(|e| {
+                    self.failed = Some(format!("Cannot create output: {e}"));
+                })?);
+            }
             Ok(self.file.as_mut().unwrap())
         }
     }
     impl Write for LazyFile<'_> {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.open()?.write(data) }
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let result = self.open()?.write(data);
+            if let Err(e) = &result {
+                // Too large for the destination's filesystem (4 GiB on FAT32)
+                // concerns this file only; anything else will stop the next too.
+                let prefix = if e.kind() == io::ErrorKind::FileTooLarge { "Write error: " } else { extract_job::OUTPUT_FAILED };
+                if e.kind() != io::ErrorKind::Interrupted { self.failed = Some(format!("{prefix}{e}")); }
+            }
+            result
+        }
         fn flush(&mut self) -> io::Result<()> { self.open()?.flush() }
     }
-    let mut out = LazyFile { path, file: None };
-    copy(&mut out)?;
+    let mut out = LazyFile { path, file: None, failed: None };
+    if let Err(error) = copy(&mut out) {
+        if out.file.take().is_some() && Path::new(path).is_file() { let _ = fs::remove_file(path); }
+        return Err(out.failed.unwrap_or(error));
+    }
     out.open().map_err(|e| format!("Cannot create output: {e}"))?;
     Ok(())
 }
@@ -92,13 +109,6 @@ impl Output<'_> {
         match self {
             Self::Disk(dest) => extract_file_from_fs(fs, path, dest, ns),
             Self::Stream(out) => {
-                let entry = if let Some(base) = path.strip_suffix(".[R]") {
-                    DirectoryEntry::File(open_resource_fork(fs, base, ns)?)
-                } else { fs.open_view(path, ns).map_err(|e| format!("Path error: {e}"))?.ok_or("File not found")? };
-                let h = entry.header();
-                if h.file_flags.bits() & 0x80 != 0 || h.file_unit_size != 0 || h.interleave_gap_size != 0 || h.extended_attribute_record_length != 0 {
-                    return Err("Hashing this allocation layout is not supported.".into());
-                }
                 copy_file_from_fs(fs, path, *out, ns)
             },
             Self::Location(result) => { **result = Some(iso_location(fs, path, ns)?); Ok(()) }
@@ -137,18 +147,23 @@ impl Output<'_> {
 
 #[derive(Serialize, Debug)]
 pub(crate) struct SectorRange {
-    start_lba: u64,
-    end_lba: u64,
+    pub(crate) start_lba: u64,
+    pub(crate) end_lba: u64,
     sector_count: u64,
     start_byte_offset: u32,
     end_byte_offset: u32,
+}
+impl SectorRange {
+    pub(crate) fn byte_len(&self, block: u64) -> u64 {
+        (self.sector_count - 1) * block + self.end_byte_offset as u64 + 1 - self.start_byte_offset as u64
+    }
 }
 #[derive(Serialize, Debug)]
 pub(crate) struct Location {
     is_directory: bool,
     logical_block_size: u32,
     declared_bytes: u64,
-    ranges: Vec<SectorRange>,
+    pub(crate) ranges: Vec<SectorRange>,
     sector_count: u64,
     // None when the detached viewer cannot represent this filesystem address.
     viewer_lba: Option<u64>,
@@ -209,10 +224,16 @@ fn add_extent(ranges: &mut Vec<SectorRange>, h: &Allocation, block: u64) -> Resu
     Ok(())
 }
 fn iso_location<T: ISO9660Reader>(fs: &ISO9660<T>, path: &str, ns: NameSpace) -> Result<Location, String> {
+    iso_resolve(fs, path, ns).map(|(_, location)| location)
+}
+
+// An entry and every sector range holding it. Extraction, hashing and the
+// location view all read this, so they cannot disagree about where a file is.
+pub(crate) fn iso_resolve<T: ISO9660Reader>(fs: &ISO9660<T>, path: &str, ns: NameSpace) -> Result<(DirectoryEntry<T>, Location), String> {
     let entry = if let Some(base) = path.strip_suffix(".[R]") {
         DirectoryEntry::File(open_resource_fork(fs, base, ns)?)
     } else {
-        fs.open_view(path, ns).map_err(|e| format!("Path error: {e}"))?.ok_or("File not found")?
+        fs.open_view(path, ns).map_err(|e| format!("Path error: {e}"))?.ok_or_else(|| format!("File not found: {path}"))?
     };
     let is_directory = matches!(&entry, DirectoryEntry::Directory(_));
     let mut headers = vec![entry.header().clone()];
@@ -256,7 +277,7 @@ fn iso_location<T: ISO9660Reader>(fs: &ISO9660<T>, path: &str, ns: NameSpace) ->
         }, result.logical_block_size as u64)?;
     }
     result.sector_count = unique_sector_count(&result.ranges);
-    Ok(result)
+    Ok((entry, result))
 }
 
 #[tauri::command]
@@ -499,6 +520,7 @@ mod tests {
         b[18..25].copy_from_slice(&[126, 10, 20, 0, 0, 0, 0]); b[25] = flags;
         b[28] = 1; b[31] = 1; b[32] = name.len() as u8; b[33..33+name.len()].copy_from_slice(name); b
     }
+    fn with(mut record: Vec<u8>, at: usize, value: u8) -> Vec<u8> { record[at] = value; record }
     fn iso() -> Vec<u8> {
         let mut bytes = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/iso9660/test.iso")).unwrap();
         bytes.resize(64 * 2048, 0); both32(&mut bytes, 16 * 2048 + 80, 64);
@@ -506,10 +528,13 @@ mod tests {
         bytes[24*2048..25*2048].fill(0); let mut pos = 24*2048;
         for rec in [record(&[0],24,2048,2), record(&[1],24,2048,2), record(b"PLAIN.BIN;1",32,2051,0),
             record(b"EMPTY;1",0,0,0), record(b"SUB",26,2048,2),
-            record(b"SPLIT.BIN;1",30,2048,128), record(b"SPLIT.BIN;1",35,3,0)] {
+            record(b"SPLIT.BIN;1",30,2048,128), record(b"SPLIT.BIN;1",35,3,0),
+            with(record(b"XATTR.BIN;1",40,100,0),1,1), with(with(record(b"WOVEN.BIN;1",44,4196,0),26,1),27,1)] {
             bytes[pos..pos+rec.len()].copy_from_slice(&rec); pos += rec.len();
         }
-        bytes[32*2048..33*2048+3].fill(0x51); bytes
+        bytes[32*2048..33*2048+3].fill(0x51);
+        for lba in [30,35,40,41,44,45,46,47,48] { bytes[lba*2048..(lba+1)*2048].fill(lba as u8); }
+        bytes
     }
     #[test]
     fn iso_locations_and_hashes_match_raw_and_cooked_bytes() {
@@ -544,7 +569,23 @@ mod tests {
             extract_single_file(image.clone(), path, dest.clone(), Some("ISO 9660".into())).unwrap();
             assert_eq!(fs::read(dest).unwrap(), bytes[32*2048..33*2048+3], "{name}");
             assert!(hash_file(image.clone(), "/SUB".into(), Some("ISO 9660".into()), 0, cancel(), &mut |_| {}).unwrap_err().contains("files only"));
-            assert!(hash_file(image.clone(), "/SPLIT.BIN".into(), Some("ISO 9660".into()), 0, cancel(), &mut |_| {}).unwrap_err().contains("allocation layout"));
+            // Several extents, a leading attribute record, and interleaving.
+            let fill = |parts: &[(u8, usize)]| parts.iter().flat_map(|&(b, n)| vec![b; n]).collect::<Vec<u8>>();
+            for (file, expected) in [("SPLIT.BIN", fill(&[(30,2048),(35,3)])), ("XATTR.BIN", fill(&[(41,100)])), ("WOVEN.BIN", fill(&[(44,2048),(46,2048),(48,100)]))] {
+                let dest = temp.file("layout.bin");
+                extract_single_file(image.clone(), format!("/{file}"), dest.clone(), Some("ISO 9660".into())).unwrap();
+                assert_eq!(fs::read(dest).unwrap(), expected, "{name} {file}");
+                let result = hash_file(image.clone(), format!("/{file}"), Some("ISO 9660".into()), 0, cancel(), &mut |_| {}).unwrap();
+                assert_eq!(result.sha256, hash(&expected).sha256, "{name} {file}");
+                let listed = list_disc_contents(image.clone(), "/".into(), Some("ISO 9660".into()), false).unwrap();
+                let sizes: Vec<_> = listed.iter().filter(|e| e.name == file).map(|e| e.size_bytes).collect();
+                assert_eq!(sizes, [expected.len() as u64], "{name} {file}");
+            }
+            let mut job = ExtractJob::default();
+            extract_directory(&image, "/", &temp.file("tree"), Some("ISO 9660".into()), &mut job).unwrap();
+            // SUB keeps test.iso's files, which lie past the end of this image.
+            assert!(job.report.failed.iter().all(|f| f.path.starts_with("/SUB/")), "{:?}", job.report.failed);
+            assert_eq!(fs::metadata(temp.0.join("tree/SPLIT.BIN")).unwrap().len(), 2051);
             let mut location = None;
             dispatch_single_file(image.clone(), "/SPLIT.BIN".into(), Some("ISO 9660".into()), &mut Output::Location(&mut location)).unwrap();
             let loc = location.unwrap(); assert_eq!(loc.declared_bytes,2051);

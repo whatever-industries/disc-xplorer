@@ -237,6 +237,8 @@
   "File content": "फ़ाइल सामग्री",
   "Filesystems": "फ़ाइल सिस्टम",
   "Finished": "समाप्त",
+  "Finished with errors": "त्रुटियों के साथ समाप्त",
+  "Files that could not be extracted: {0}": "जो फ़ाइलें निकाली नहीं जा सकीं: {0}",
   "Finishing": "समापन",
   "First (Home)": "पहला (होम)",
   "Folder already exists. Choose another image name or location.": "फ़ोल्डर पहले से मौजूद है। कोई अन्य छवि नाम या स्थान चुनें.",
