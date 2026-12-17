@@ -294,7 +294,13 @@ pub(super) fn locate_file(image_path: String, file_path: String, filesystem: Opt
         // The viewer addresses descriptor images relative to the first data
         // track. Do not pass a disc-absolute extent straight to that view.
         let lower = image_path.to_lowercase();
-        let track = if lower.ends_with(".cue") { parse_cue_all_data_tracks(Path::new(&image_path)).ok().and_then(|t| t.into_iter().next()) }
+        let track = if lower.ends_with(".cue") {
+            parse_cue_all_data_tracks(Path::new(&image_path)).ok().and_then(|t| t.into_iter().next()).map(|mut t| {
+                // The viewer runs to the end of the BIN, past this track.
+                t.sector_count = std::fs::metadata(&t.bin_path).map_or(0, |m| m.len().saturating_sub(t.track_offset) / t.stride);
+                t
+            })
+        }
             else if matches!(ext_of(Path::new(&image_path)).as_str(), "mds" | "nrg" | "ccd" | "cdi" | "gdi" | "b5t" | "b6t" | "cif") { parse_track(&image_path).ok() }
             else { None };
         result.viewer_lba = if let Some(t) = track {

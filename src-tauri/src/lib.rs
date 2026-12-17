@@ -210,19 +210,9 @@ impl ISO9660Reader for MultiTrackBinReader {
             t.file.seek(SeekFrom::Start(pos))?;
             return t.file.read(buf);
         }
-        // Multi-BIN: dispatch by absolute LBA.
-        // LBA < 32 (PVD + early structures) is read track-relatively from the root track.
-        let (idx, adjusted) = if lba < 32 {
-            (self.root_idx, lba)
-        } else {
-            self.tracks.iter().enumerate()
-                .find(|(_, t)| lba >= t.start_lba
-                    && (t.sector_count == 0 || lba < t.start_lba + t.sector_count))
-                .map(|(i, t)| (i, lba - t.start_lba))
-                .unwrap_or((self.root_idx, lba))
-        };
+        let Some((idx, adjusted)) = self.locate(lba) else { return Ok(0) };
         let t = &mut self.tracks[idx];
-        let pos = t.track_offset + adjusted * t.stride + t.user_data_offset;
+        let pos = t.track_offset.wrapping_add_signed(adjusted * t.stride as i64) + t.user_data_offset;
         t.file.seek(SeekFrom::Start(pos))?;
         t.file.read(buf)
     }
@@ -242,26 +232,63 @@ impl ISO9660Reader for MultiTrackBinReader {
 }
 
 impl MultiTrackBinReader {
+    // Which track holds a sector, and where in it. Descriptors (LBA < 32) are
+    // addressed from the start of the root track, everything else by absolute
+    // LBA. A BIN can also store the gap before its track, and files do live
+    // there: those come out negative.
+    // None is a sector no data track holds, such as a Photo CD's audio.
+    fn locate(&self, lba: u64) -> Option<(usize, i64)> {
+        if lba < 32 { return Some((self.root_idx, lba as i64)); }
+        self.tracks.iter().position(|t| lba >= t.start_lba && (t.sector_count == 0 || lba < t.start_lba + t.sector_count))
+            .or_else(|| self.tracks.iter().position(|t| lba < t.start_lba && t.start_lba - lba <= t.track_offset / t.stride))
+            .map(|i| (i, lba as i64 - self.tracks[i].start_lba as i64))
+            // Some later sessions address their own sectors from zero.
+            .or_else(|| {
+                let count = self.tracks[self.root_idx].sector_count;
+                (count == 0 || lba < count).then_some((self.root_idx, lba as i64))
+            })
+    }
+
+    // Open every data track of a disc, rooted at the one that holds the volume.
+    fn for_tracks(tracks: &[DataTrack], root_idx: usize) -> Result<Self, String> {
+        let tracks = tracks.iter().map(|t| Ok(TrackFile {
+            file: File::open(&t.bin_path).map_err(|e| format!("Cannot open BIN: {e}"))?,
+            track_offset: t.track_offset,
+            user_data_offset: t.user_data_offset,
+            stride: t.stride,
+            lba_offset: t.lba_offset,
+            start_lba: t.lba_offset,
+            sector_count: t.sector_count,
+            descramble: t.descramble,
+        })).collect::<Result<Vec<_>, String>>()?;
+        Ok(MultiTrackBinReader { tracks, root_idx, multi_bin: true })
+    }
+
+    // Whether the root directory named by the volume descriptor is really there.
+    fn has_root_directory(&mut self) -> bool {
+        let mut sector = [0u8; 2048];
+        if self.read_at(&mut sector, 16).ok() != Some(2048) || &sector[1..6] != b"CD001" { return false; }
+        let root = u32::from_le_bytes(sector[158..162].try_into().unwrap()) as u64;
+        // Its first record is the directory itself: name length 1, name 0.
+        self.read_at(&mut sector, root).ok() == Some(2048)
+            && sector[0] >= 34 && sector[25] & 2 != 0 && sector[32] == 1 && sector[33] == 0
+    }
+
     // Shared body for the two raw reads: locate the track holding `lba`, pull the
     // whole sector, descramble if needed, and hand back everything from `skip`.
     fn read_sector_from(&mut self, lba: u64, skip: usize, out: &mut [u8]) -> io::Result<usize> {
         let (idx, adjusted) = if !self.multi_bin {
             let t = &self.tracks[self.root_idx];
             let adj = if lba >= t.lba_offset { lba - t.lba_offset } else { lba };
-            (self.root_idx, adj)
-        } else if lba < 32 {
-            (self.root_idx, lba)
+            (self.root_idx, adj as i64)
         } else {
-            self.tracks.iter().enumerate()
-                .find(|(_, t)| lba >= t.start_lba && (t.sector_count == 0 || lba < t.start_lba + t.sector_count))
-                .map(|(i, t)| (i, lba - t.start_lba))
-                .unwrap_or((self.root_idx, lba))
+            match self.locate(lba) { Some(found) => found, None => return Ok(0) }
         };
         let t = &mut self.tracks[idx];
         if t.stride != RAW_SECTOR_SIZE || t.user_data_offset != 24 {
             return Ok(0); // not a Mode 2 raw sector layout
         }
-        let pos = t.track_offset + adjusted * t.stride;
+        let pos = t.track_offset.wrapping_add_signed(adjusted * t.stride as i64);
         t.file.seek(SeekFrom::Start(pos))?;
         let mut sector = [0u8; 2352];
         let mut filled = 0usize;
@@ -880,6 +907,9 @@ fn parse_cue_for_data_track(cue_path: &Path) -> Result<DataTrack, String> {
     flush_audio_pregap!();
 
     if let Some(last) = last_data {
+        if let Ok(mut all) = parse_cue_all_data_tracks(cue_path) {
+            if let Some(root) = iso_root_track(&all) { return Ok(all.swap_remove(root)); }
+        }
         // Photo CD / VCD: last data track has no PVD — filesystem is in the first track.
         if let Some(first) = first_data {
             if first.bin_path != last.bin_path && !has_pvd(&last) {
@@ -913,9 +943,18 @@ fn parse_cue_for_data_track(cue_path: &Path) -> Result<DataTrack, String> {
     Err(NO_DATA_TRACK.to_string())
 }
 
+// The data track an ISO 9660 disc is browsed from: the newest session whose
+// descriptor leads to a root directory. Two-session discs can end in a stub that
+// repeats the first session's descriptor with no directory behind it, and only
+// the first track of a Video CD has a descriptor at all.
+fn iso_root_track(tracks: &[DataTrack]) -> Option<usize> {
+    (0..tracks.len()).rev().find(|&i| has_pvd(&tracks[i])
+        && MultiTrackBinReader::for_tracks(tracks, i).is_ok_and(|mut r| r.has_root_directory()))
+}
+
 fn has_pvd(track: &DataTrack) -> bool {
     let Ok(mut f) = File::open(&track.bin_path) else { return false };
-    let pos = track.track_offset + 16 * RAW_SECTOR_SIZE + track.user_data_offset;
+    let pos = track.track_offset + 16 * track.stride + track.user_data_offset;
     if f.seek(SeekFrom::Start(pos)).is_err() { return false }
     let mut buf = [0u8; 6];
     if f.read_exact(&mut buf).is_err() { return false }
@@ -931,6 +970,7 @@ fn parse_cue_all_data_tracks(cue_path: &Path) -> Result<Vec<DataTrack>, String> 
     let mut cur_track_type: Option<String> = None;
     let mut cur_index01: Option<u64> = None;
     let mut all_data: Vec<DataTrack> = Vec::new();
+    let mut cur_first_index: Option<u64> = None;
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -946,8 +986,20 @@ fn parse_cue_all_data_tracks(cue_path: &Path) -> Result<Vec<DataTrack>, String> 
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             cur_track_type = parts.get(2).map(|s| s.to_uppercase());
             cur_index01 = None;
-        } else if let Some(rest) = upper.strip_prefix("INDEX 01 ") {
-            cur_index01 = msf_to_sectors(rest.trim());
+            cur_first_index = None;
+        } else if let Some(rest) = upper.strip_prefix("INDEX ") {
+            let mut parts = rest.split_whitespace();
+            let (id, at) = (parts.next(), parts.next().and_then(msf_to_sectors));
+            if cur_first_index.is_none() {
+                cur_first_index = at;
+                // A track sharing this BIN starts here, so the one before it ends.
+                if let (Some(at), Some(bin), Some(last)) = (at, &cur_bin, all_data.last_mut()) {
+                    if last.bin_path == *bin {
+                        last.sector_count = last.sector_count.min(at.saturating_sub(last.track_offset / RAW_SECTOR_SIZE));
+                    }
+                }
+            }
+            if id == Some("01") { cur_index01 = at; }
         }
 
         if let (Some(ref bin), Some(ref mode), Some(idx)) = (&cur_bin, &cur_track_type, cur_index01) {
@@ -1383,97 +1435,85 @@ fn parse_cdi_walk(path: &Path, out: &mut Vec<(DataTrack, bool)>) -> Result<(), S
 // Line 1: num_tracks. Remaining lines: <num> <start_lba> <type> <sector_size> <file> <flags>
 // type 0 = audio, 4 = data. sector_size typically 2352 (raw) or 2048 (cooked).
 
-fn parse_gdi_for_data_track(gdi_path: &Path) -> Result<DataTrack, String> {
+struct GdiTrack { number: u32, lba: u64, is_data: bool, sector_size: u64, path: PathBuf }
+
+// One line per track: number, disc LBA, type (0 audio, 4 data), sector size, file
+// name (quoted when it has spaces), offset.
+fn parse_gdi(gdi_path: &Path) -> Result<Vec<GdiTrack>, String> {
     let text = fs::read_to_string(gdi_path).map_err(|e| format!("Cannot read GDI: {e}"))?;
     let dir = gdi_path.parent().unwrap_or(Path::new("."));
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.next().ok_or("GDI: missing track count")?;
+    Ok(lines.filter_map(|line| {
+        let mut rest = line;
+        let mut field = || {
+            let (head, tail) = rest.trim_start().split_once(char::is_whitespace)?;
+            rest = tail;
+            head.parse::<u64>().ok()
+        };
+        let (number, lba, kind, sector_size) = (field()?, field()?, field()?, field()?);
+        let name = extract_quoted(rest).or_else(|| rest.split_whitespace().next())?;
+        (sector_size > 0).then(|| GdiTrack {
+            number: number as u32, lba, is_data: kind != 0, sector_size, path: resolve_cue_file(dir, name),
+        })
+    }).collect())
+}
 
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    lines.next().ok_or("GDI: missing track count")?; // skip count line
+fn parse_gdi_all_data_tracks(gdi_path: &Path) -> Result<Vec<DataTrack>, String> {
+    Ok(parse_gdi(gdi_path)?.into_iter().filter(|t| t.is_data && t.path.exists()).map(|t| {
+        let stride = t.sector_size;
+        let user_data_offset = if stride == 2048 { 0 } else { detect_sector_format_at(&t.path, 0).1 };
+        // Each track is its own file, which may begin with a stored pregap.
+        let track_offset = cdi_align_to_pvd(&t.path, 0, stride, user_data_offset).unwrap_or(0);
+        let sector_count = fs::metadata(&t.path).map(|m| m.len().saturating_sub(track_offset) / stride).unwrap_or(0);
+        DataTrack { bin_path: t.path, track_offset, user_data_offset, stride, lba_offset: t.lba, descramble: false, form2_edc_reserved: false, sector_count }
+    }).collect())
+}
 
-    // Keep best data track with a confirmed PVD (prefer highest start_lba, i.e. GD-ROM area).
-    let mut best_with_pvd: Option<(u64, DataTrack)> = None;
-    let mut best_without_pvd: Option<(u64, DataTrack)> = None;
-
-    for line in lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 5 { continue; }
-        let start_lba: u64 = match parts[1].parse() { Ok(v) => v, Err(_) => continue };
-        let track_type: u32 = match parts[2].parse() { Ok(v) => v, Err(_) => continue };
-        let sector_size: u64 = match parts[3].parse() { Ok(v) => v, Err(_) => continue };
-        let filename = parts[4].trim_matches('"');
-
-        if track_type == 0 { continue; } // audio
-
-        let bin_path = dir.join(filename);
-        if !bin_path.exists() { continue; }
-
-        let stride = sector_size;
-        let user_data_offset = if stride == 2048 { 0 } else { detect_sector_format_at(&bin_path, 0).1 };
-        let sector_count = fs::metadata(&bin_path).map(|m| m.len() / stride).unwrap_or(0);
-
-        // base_offset=0: each GDI track file starts at byte 0.
-        let pvd_offset = cdi_align_to_pvd(&bin_path, 0, stride, user_data_offset);
-        let track_offset = pvd_offset.unwrap_or(0);
-
-        let dt = DataTrack { bin_path, track_offset, user_data_offset, stride, lba_offset: start_lba, descramble: false, form2_edc_reserved: false, sector_count };
-        if pvd_offset.is_some() {
-            if best_with_pvd.as_ref().map_or(true, |(best, _)| start_lba > *best) {
-                best_with_pvd = Some((start_lba, dt));
-            }
-        } else if best_without_pvd.as_ref().map_or(true, |(best, _)| start_lba > *best) {
-            best_without_pvd = Some((start_lba, dt));
-        }
+// The tracks that make up the volume being browsed. A GD-ROM's high-density area
+// (LBA 45000 on) is a disc of its own, unrelated to the short CD area before it.
+fn parse_gdi_volume_tracks(gdi_path: &Path) -> Result<Vec<DataTrack>, String> {
+    let mut tracks = parse_gdi_all_data_tracks(gdi_path)?;
+    if tracks.iter().any(|t| t.lba_offset >= GD_AREA_LBA && has_pvd(t)) {
+        tracks.retain(|t| t.lba_offset >= GD_AREA_LBA);
     }
+    Ok(tracks)
+}
 
-    best_with_pvd.map(|(_, dt)| dt)
-        .or_else(|| best_without_pvd.map(|(_, dt)| dt))
-        .ok_or_else(|| "No data track found in GDI image".to_string())
+const GD_AREA_LBA: u64 = 45_000;
+
+fn parse_gdi_for_data_track(gdi_path: &Path) -> Result<DataTrack, String> {
+    let mut tracks = parse_gdi_volume_tracks(gdi_path)?;
+    let root = iso_root_track(&tracks)
+        .or_else(|| tracks.iter().rposition(has_pvd))
+        .or_else(|| tracks.len().checked_sub(1))
+        .ok_or("No data track found in GDI image")?;
+    Ok(tracks.swap_remove(root))
 }
 
 #[tauri::command]
 fn get_gdi_tracks(gdi_path: String) -> Result<Vec<TrackInfo>, String> {
-    let path = Path::new(&gdi_path);
-    let text = fs::read_to_string(path).map_err(|e| format!("Cannot read GDI: {e}"))?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    lines.next().ok_or("GDI: missing track count")?; // skip count line
-
-    let mut tracks: Vec<TrackInfo> = Vec::new();
-    for line in lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 5 { continue; }
-        let number: u32    = match parts[0].parse() { Ok(v) => v, Err(_) => continue };
-        let disc_lba: u64  = match parts[1].parse() { Ok(v) => v, Err(_) => continue };
-        let track_type: u32 = match parts[2].parse() { Ok(v) => v, Err(_) => continue };
-        let sector_size: u64 = match parts[3].parse() { Ok(v) => v, Err(_) => continue };
-        let filename = parts[4].trim_matches('"');
-
-        let bin_path = dir.join(filename);
-        let num_sectors = fs::metadata(&bin_path).map(|m| m.len() / sector_size).unwrap_or(0);
-        let is_data = track_type != 0;
-        let mode = if !is_data {
-            "AUDIO".to_string()
-        } else if sector_size == 2048 {
-            "MODE1/2048".to_string()
+    let tracks: Vec<TrackInfo> = parse_gdi(Path::new(&gdi_path))?.into_iter().map(|t| TrackInfo {
+        number: t.number,
+        is_data: t.is_data,
+        mode: if !t.is_data {
+            "AUDIO"
+        } else if t.sector_size == 2048 {
+            "MODE1/2048"
+        } else if detect_sector_format_at(&t.path, 0).1 == 24 {
+            "MODE2/2352"
         } else {
-            let udo = detect_sector_format_at(&bin_path, 0).1;
-            if udo == 24 { "MODE2/2352".to_string() } else { "MODE1/2352".to_string() }
-        };
-        // GD-ROM discs: tracks with disc LBA < 45000 are the CD-DA area (session 1),
-        // tracks at LBA >= 45000 are the GD-ROM high-density area (session 2).
-        let session = if disc_lba < 45000 { 1u32 } else { 2 };
+            "MODE1/2352"
+        }.to_string(),
         // start_lba=0: each GDI track is its own file starting at byte 0.
         // open_audio_src uses start_lba * RAW_SECTOR_SIZE as the seek offset within bin_path.
-        tracks.push(TrackInfo {
-            number, is_data, mode,
-            start_lba: 0,
-            num_sectors, session,
-            bin_path: bin_path.to_string_lossy().into_owned(),
-            pregap_sectors: 0,
-            next_pregap_sectors: 0,
-        });
-    }
+        start_lba: 0,
+        num_sectors: fs::metadata(&t.path).map(|m| m.len() / t.sector_size).unwrap_or(0),
+        session: if t.lba < GD_AREA_LBA { 1 } else { 2 },
+        bin_path: t.path.to_string_lossy().into_owned(),
+        pregap_sectors: 0,
+        next_pregap_sectors: 0,
+    }).collect();
 
     if tracks.is_empty() { return Err("No tracks found in GDI".to_string()); }
     Ok(tracks)
@@ -5244,31 +5284,11 @@ struct RawSyncTrack {
 // falsely reported as missing just because they live in another BIN.
 fn raw_sync_geometry(image_path: &str) -> Option<Vec<RawSyncTrack>> {
     let lower = image_path.to_lowercase();
-    if lower.ends_with(".cue") {
-        let tracks = parse_cue_all_data_tracks(Path::new(image_path)).ok()?;
-        let mut result = Vec::new();
-        for track in tracks.into_iter().filter(|t| t.stride >= RAW_SECTOR_SIZE) {
-            let total = fs::metadata(&track.bin_path)
-                .ok()?
-                .len()
-                .saturating_sub(track.track_offset)
-                / track.stride;
-            if total > 0 {
-                result.push(RawSyncTrack {
-                    file_path: track.bin_path,
-                    base: track.track_offset,
-                    total,
-                    lba_base: track.lba_offset,
-                    stride: track.stride,
-                    descramble: track.descramble,
-                    form2_edc_reserved: track.form2_edc_reserved,
-                });
-            }
-        }
-        return (!result.is_empty()).then_some(result);
-    }
-    if lower.ends_with(".mds") {
-        let tracks = parse_mds_all_data_tracks(Path::new(image_path)).ok()?;
+    if lower.ends_with(".cue") || lower.ends_with(".gdi") || lower.ends_with(".mds") {
+        let path = Path::new(image_path);
+        let tracks = if lower.ends_with(".cue") { parse_cue_all_data_tracks(path) }
+            else if lower.ends_with(".gdi") { parse_gdi_all_data_tracks(path) }
+            else { parse_mds_all_data_tracks(path) }.ok()?;
         let mut result = Vec::new();
         for track in tracks.into_iter().filter(|t| t.stride >= RAW_SECTOR_SIZE) {
             let available = fs::metadata(&track.bin_path)
@@ -7243,7 +7263,7 @@ macro_rules! with_fs {
         let path: &str = $image_path.as_ref();
         let lower = path.to_lowercase();
         if lower.ends_with(".cue") {
-            let $fs = open_iso_fs_for_cue(Path::new(path))?;
+            let $fs = open_iso_image(path, &parse_track(path)?)?;
             $body
         } else if lower.ends_with(".mds") {
             let track = parse_mds_for_data_track(Path::new(path))?;
@@ -9007,41 +9027,21 @@ fn open_iso_fs(track: &DataTrack) -> Result<ISO9660<MultiTrackBinReader>, String
     ISO9660::new(reader).map_err(|e| format!("Invalid disc image: {e}"))
 }
 
-// Builds an ISO 9660 reader for a CUE sheet, using a multi-BIN reader when the
-// disc has separate data tracks in different BIN files (Photo CD, VCD, etc.).
-fn open_iso_fs_for_cue(cue_path: &Path) -> Result<ISO9660<MultiTrackBinReader>, String> {
-    let all_tracks = parse_cue_all_data_tracks(cue_path)?;
-
-    let use_multi_bin = all_tracks.len() > 1
-        && all_tracks.windows(2).any(|w| w[0].bin_path != w[1].bin_path);
-
-    if use_multi_bin {
-        // Use the newest session carrying a PVD as the volume root. Its
-        // directory tree may still reference extents in an earlier-session BIN,
-        // so keep every data track available for absolute-LBA dispatch.
-        let root_idx = all_tracks.iter().rposition(has_pvd).unwrap_or(0);
-        let mut track_files: Vec<TrackFile> = Vec::with_capacity(all_tracks.len());
-        for dt in all_tracks {
-            let file = File::open(&dt.bin_path).map_err(|e| format!("Cannot open BIN: {e}"))?;
-            track_files.push(TrackFile {
-                file,
-                track_offset: dt.track_offset,
-                user_data_offset: dt.user_data_offset,
-                stride: dt.stride,
-                lba_offset: dt.lba_offset,
-                start_lba: dt.lba_offset,
-                sector_count: dt.sector_count,
-                descramble: false,
-            });
-        }
-        let reader = MultiTrackBinReader { tracks: track_files, root_idx, multi_bin: true };
-        ISO9660::new(reader).map_err(|e| format!("Invalid disc image: {e}"))
-    } else {
-        let dt = all_tracks.into_iter().last().unwrap();
-        let bin = File::open(&dt.bin_path).map_err(|e| format!("Cannot open BIN: {e}"))?;
-        let reader = MultiTrackBinReader::single(bin, dt.track_offset, dt.user_data_offset, dt.stride, dt.lba_offset);
-        ISO9660::new(reader).map_err(|e| format!("Invalid disc image: {e}"))
-    }
+// The ISO 9660 volume of a track-descriptor image. CUE and GDI discs can keep
+// their files in several data tracks (Photo CD, Video CD, Dreamcast, later
+// sessions), so those are opened together; `track` is the one the rest were
+// detected from.
+fn open_iso_image(path: &str, track: &DataTrack) -> Result<ISO9660<MultiTrackBinReader>, String> {
+    let tracks = match ext_of(Path::new(path)).as_str() {
+        "cue" => parse_cue_all_data_tracks(Path::new(path))?,
+        "gdi" => parse_gdi_volume_tracks(Path::new(path))?,
+        _ => Vec::new(),
+    };
+    if tracks.len() < 2 { return open_iso_fs(track); }
+    let root = iso_root_track(&tracks)
+        .or_else(|| tracks.iter().rposition(has_pvd))
+        .unwrap_or(0);
+    ISO9660::new(MultiTrackBinReader::for_tracks(&tracks, root)?).map_err(|e| format!("Invalid disc image: {e}"))
 }
 
 // Returns true when filesystem is None (auto-detect) OR explicitly matches target.
@@ -9179,10 +9179,8 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
                 TrackFs::Gcm => open_gcm_fs(&track)?.list_directory(&dir_path),
                 TrackFs::Hfs => open_hfs_fs(&track)?.list_directory(&dir_path),
                 TrackFs::Udf => open_udf_fs(&track)?.list_directory(&dir_path),
-                TrackFs::Iso if lower.ends_with(".cue") =>
-                    collect_entries(&open_iso_fs_for_cue(Path::new(path))?, &dir_path, ns, show_resource_forks),
                 TrackFs::Iso =>
-                    collect_entries(&open_iso_fs(&track)?, &dir_path, ns, show_resource_forks),
+                    collect_entries(&open_iso_image(path, &track)?, &dir_path, ns, show_resource_forks),
             }
         }
     } else if lower.ends_with(".chd") {
@@ -9876,7 +9874,7 @@ fn disc_volume_label(image_path: String, filesystem: Option<String>) -> String {
                     vol
                 }
             }
-            TrackFs::Iso => open_iso_fs(&t).map(|f| f.volume_identifier().to_string()).unwrap_or_default(),
+            TrackFs::Iso => open_iso_image(&image_path, &t).map(|f| f.volume_identifier().to_string()).unwrap_or_default(),
             // GameCube/Wii, Xbox and 3DO carry a title rather than a volume label;
             // nothing dependable to show, so fall back to the file name.
             _ => String::new(),
@@ -10068,10 +10066,8 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
                 TrackFs::Gcm => target.copy(&mut open_gcm_fs(&track)?, &file_path),
                 TrackFs::Hfs => target.copy(&mut open_hfs_fs(&track)?, &file_path),
                 TrackFs::Udf => target.copy(&mut open_udf_fs(&track)?, &file_path),
-                TrackFs::Iso if lower.ends_with(".cue") =>
-                    target.iso(&open_iso_fs_for_cue(Path::new(path))?, &file_path, ns),
                 TrackFs::Iso =>
-                    target.iso(&open_iso_fs(&track)?, &file_path, ns),
+                    target.iso(&open_iso_image(path, &track)?, &file_path, ns),
             }
         }
     } else if lower.ends_with(".chd") {
@@ -10304,10 +10300,8 @@ fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Op
                 TrackFs::Gcm => extract_tree!(job, open_gcm_fs(&track)?, dir_path, &dest_path),
                 TrackFs::Hfs => extract_tree!(job, open_hfs_fs(&track)?, dir_path, &dest_path),
                 TrackFs::Udf => extract_tree!(job, open_udf_fs(&track)?, dir_path, &dest_path),
-                TrackFs::Iso if lower.ends_with(".cue") =>
-                    extract_tree!(job, IsoExtract { fs: &open_iso_fs_for_cue(Path::new(path))?, ns }, dir_path, &dest_path),
                 TrackFs::Iso =>
-                    extract_tree!(job, IsoExtract { fs: &open_iso_fs(&track)?, ns }, dir_path, &dest_path),
+                    extract_tree!(job, IsoExtract { fs: &open_iso_image(path, &track)?, ns }, dir_path, &dest_path),
             }
         }
     } else if lower.ends_with(".chd") {
@@ -12394,3 +12388,5 @@ mod sector_compare_tests;
 
 #[cfg(test)]
 mod date_report_tests;
+#[cfg(test)]
+mod multi_track_tests;

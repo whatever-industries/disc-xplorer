@@ -128,6 +128,7 @@ pub(super) fn collect_info(image_path: &str) -> Result<DiscInfo, String> {
     // track. Respect the parsed stride, payload offset and descrambling mode.
     let data_tracks = match ext_of(path).as_str() {
         "cue" => parse_cue_all_data_tracks(path).unwrap_or_default(),
+        "gdi" => parse_gdi_all_data_tracks(path).unwrap_or_default(),
         "cdi" => parse_cdi_all_data_tracks(path).unwrap_or_default().into_iter().map(|(t, _)| t).collect(),
         _ => Vec::new(),
     };
