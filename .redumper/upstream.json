@@ -1,26 +1,26 @@
 {
-  "tag": "b780",
-  "automaticRelease": "2.1.14",
+  "tag": "b781",
+  "automaticRelease": "2.2.2",
   "assets": {
     "macos-arm64": {
-      "name": "redumper-b780-macos-arm64.zip",
-      "sha256": "e20b1f6f9e5a548ce799a1026a19cf37b2fba0121b2ead30101bd03e24c8289f"
+      "name": "redumper-b781-macos-arm64.zip",
+      "sha256": "32f823e6689130519074df578f6cea43e7a18938beb07d08ff29b916a0e53036"
     },
     "windows-x64": {
-      "name": "redumper-b780-windows-x64.zip",
-      "sha256": "ffc74f9cbb77b4b58beb895cfb414e42b6aafa47e8d7fed761b97fdd907262ec"
+      "name": "redumper-b781-windows-x64.zip",
+      "sha256": "1e0639ea2ea60c67ac8aaf1fb7709c3e7bccb245631b36db2321e39b33e36c71"
     },
     "windows-arm64": {
-      "name": "redumper-b780-windows-arm64.zip",
-      "sha256": "9aeeb91bd541513b9f052a647ce08f602a9cd0f33473c1cfd3400e6fb63f6551"
+      "name": "redumper-b781-windows-arm64.zip",
+      "sha256": "2a3b11772b7fe6a1b3d678579b40d736fba1ae9f183940d1d75e4c7b01901463"
     },
     "linux-x64": {
-      "name": "redumper-b780-linux-x64.zip",
-      "sha256": "e29072990cafb4ce99921f0cbde9ba16e075f07214c08dfa49091d666b2860cd"
+      "name": "redumper-b781-linux-x64.zip",
+      "sha256": "08f7079caa1a70085e0a32d1eaea405a5a57771557d0f5d0399edf58c108797d"
     },
     "linux-arm64": {
-      "name": "redumper-b780-linux-arm64.zip",
-      "sha256": "3e80e8fbbc59c4e9915053ef37a574745379ad591dc55422d40220994a31713f"
+      "name": "redumper-b781-linux-arm64.zip",
+      "sha256": "18b9c308cee9312fab680a197221e6e0e02715d05646cb18ce59a7f704c09140"
     }
   }
 }
