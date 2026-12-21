@@ -57,6 +57,7 @@ mod kryoflux;
 mod hfs_filesystem;
 mod listing;
 mod lindbergh;
+mod session_volumes;
 mod ird;
 mod nitro_filesystem;
 mod pce_filesystem;
@@ -673,7 +674,9 @@ fn get_disc_filesystems(image_path: String) -> Result<Vec<String>, String> {
             else if lower.ends_with(".b5t") || lower.ends_with(".b6t") { parse_b5t_for_data_track(path) }
             else if lower.ends_with(".cif") { parse_cif_for_data_track(path) }
             else { parse_cdi_for_data_track(path) });
-        Ok(detect_filesystems_in_bin(&track.bin_path, track.track_offset, track.user_data_offset, track.stride, track.lba_offset, track.descramble))
+        let mut found = detect_filesystems_in_bin(&track.bin_path, track.track_offset, track.user_data_offset, track.stride, track.lba_offset, track.descramble);
+        if lower.ends_with(".cue") && found.iter().any(|f| f == "ISO 9660") { found.extend(session_volumes::names(path)); }
+        Ok(found)
     } else if lower.ends_with(".chd") {
         Ok(detect_filesystems_chd(path))
     } else if lower.ends_with(".mdx") {
@@ -9176,6 +9179,9 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
     if let Some(volume) = lindbergh::select(Path::new(path), filesystem.as_deref())? {
         return lindbergh::list(Path::new(path), &volume, &dir_path);
     }
+    if let Some(fs) = session_volumes::open(path, filesystem.as_deref())? {
+        return collect_entries(&fs, &dir_path, NameSpace::Iso, show_resource_forks);
+    }
 
     if needs_raw_volume(path) {
         let mut raw = open_raw_volume(path)?;
@@ -9908,6 +9914,9 @@ fn set_hfs_encoding(mode: u8) {
 fn disc_volume_label(image_path: String, filesystem: Option<String>) -> String {
     let path = Path::new(&image_path);
     if let Ok(Some(volume)) = lindbergh::select(path, filesystem.as_deref()) { return volume.id; }
+    if let Ok(Some(fs)) = session_volumes::open(&image_path, filesystem.as_deref()) {
+        return fs.volume_identifier().trim().trim_end_matches('\u{0}').trim().to_string();
+    }
     let lower = image_path.to_lowercase();
 
     // Track-based images (cue/mds/nrg/...) go through the same dispatch the
@@ -10092,6 +10101,9 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
     let path = image_path.as_str();
     if let Some(volume) = lindbergh::select(Path::new(path), filesystem.as_deref())? {
         return target.iso_volume(&volume.open(Path::new(path))?, &file_path, volume.base / 2048);
+    }
+    if let Some(fs) = session_volumes::open(path, filesystem.as_deref())? {
+        return target.iso(&fs, &file_path, NameSpace::Iso);
     }
 
     if needs_raw_volume(path) {
@@ -10319,6 +10331,9 @@ fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Op
 
     if let Some(volume) = lindbergh::select(Path::new(path), filesystem.as_deref())? {
         let fs = volume.open(Path::new(path))?;
+        return extract_tree!(job, IsoExtract { fs: &fs, ns: NameSpace::Iso }, dir_path, &dest_path);
+    }
+    if let Some(fs) = session_volumes::open(path, filesystem.as_deref())? {
         return extract_tree!(job, IsoExtract { fs: &fs, ns: NameSpace::Iso }, dir_path, &dest_path);
     }
 

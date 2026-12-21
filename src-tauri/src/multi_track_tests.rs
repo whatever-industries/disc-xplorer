@@ -130,6 +130,39 @@ fn the_newest_complete_session_is_the_root_and_can_use_older_files() {
     let sheet = "REM SESSION 01\r\nFILE \"1.bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\nREM SESSION 02\r\nFILE \"2.bin\" BINARY\r\n  TRACK 02 MODE1/2352\r\n    INDEX 01 00:00:00\r\n";
     let want = expect("NEW", &[("OLD.BIN", "first"), ("NEW.BIN", "newer")]);
     assert_eq!(browse_split_and_merged(&dir.0, sheet), [want.clone(), want]);
+    // The first session's files are all in the newer volume: nothing more to offer.
+    assert_eq!(views(&dir.0.join("disc.cue")), Vec::<String>::new());
+    assert_eq!(views(&dir.0.join("merged.cue")), Vec::<String>::new());
+}
+
+fn views(cue: &Path) -> Vec<String> {
+    get_disc_filesystems(cue.to_string_lossy().into()).unwrap().into_iter().filter(|f| f.starts_with("ISO 9660 (")).collect()
+}
+
+#[test]
+fn an_earlier_session_with_a_volume_of_its_own_opens_as_its_own_view() {
+    let dir = Scratch::new();
+    fs::write(dir.0.join("1.bin"), track(0, 60, Some(("BOOT", 28, &[("BOOT.BIN", 40)])), &[(40, "first")])).unwrap();
+    fs::write(dir.0.join("2.bin"), track(11_460, 60, Some(("NEW", 11_480, &[("NEW.BIN", 11_490)])), &[(11_490, "newer")])).unwrap();
+    let sheet = "REM SESSION 01\r\nFILE \"1.bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\nREM SESSION 02\r\nFILE \"2.bin\" BINARY\r\n  TRACK 02 MODE1/2352\r\n    INDEX 01 00:00:00\r\n";
+    let want = expect("NEW", &[("NEW.BIN", "newer")]);
+    assert_eq!(browse_split_and_merged(&dir.0, sheet), [want.clone(), want]);
+    for cue in ["disc.cue", "merged.cue"] {
+        let image = dir.0.join(cue).to_string_lossy().into_owned();
+        assert_eq!(views(Path::new(&image)), ["ISO 9660 (Track 1)"], "{cue}");
+        let view = Some("ISO 9660 (Track 1)".to_string());
+        let names: Vec<_> = list_disc_contents(image.clone(), "/".into(), view.clone(), false).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["BOOT.BIN"], "{cue}");
+        assert_eq!(disc_volume_label(image.clone(), view.clone()), "BOOT", "{cue}");
+        let out = dir.0.join("saved");
+        tauri::async_runtime::block_on(save_file(image.clone(), "/BOOT.BIN".into(), out.to_string_lossy().into(), view.clone(), false, 0)).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "first", "{cue}");
+        let folder = dir.0.join("folder");
+        let mut job = ExtractJob::default();
+        extract_directory(&image, "/", folder.to_str().unwrap(), view, &mut job).unwrap();
+        assert_eq!(fs::read_to_string(folder.join("BOOT.BIN")).unwrap(), "first", "{cue}");
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }
 
 #[test]

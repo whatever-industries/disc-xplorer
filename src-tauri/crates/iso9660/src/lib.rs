@@ -264,6 +264,26 @@ impl<T: ISO9660Reader> ISO9660<T> {
         unlisted
     }
 
+    /// Whether any folder or file of the volume starts in `sectors`. None when
+    /// the volume holds more than `limit` entries before one is found.
+    pub fn uses_sectors(&self, sectors: std::ops::Range<u32>, limit: usize) -> Option<bool> {
+        let mut seen = HashSet::from([self.root.header.extent_loc]);
+        let mut stack = vec![self.root.clone()];
+        let mut count = 0;
+        while let Some(dir) = stack.pop() {
+            if sectors.contains(&dir.header.extent_loc) { return Some(true); }
+            for entry in dir.contents().flatten() {
+                count += 1;
+                if count > limit { return None; }
+                match entry {
+                    DirectoryEntry::Directory(child) => if seen.insert(child.header.extent_loc) { stack.push(child); },
+                    DirectoryEntry::File(file) => if file.header.extent_length > 0 && sectors.contains(&file.header.extent_loc) { return Some(true); },
+                }
+            }
+        }
+        Some(false)
+    }
+
     fn mark_reachable(&self, from: ISODirectory<T>, seen: &mut HashSet<u32>) {
         seen.insert(from.header.extent_loc);
         let mut stack = vec![from];

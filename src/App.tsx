@@ -324,6 +324,14 @@ function firstBrowsableFs(detected: string[]): string {
   return detected.find((f) => f !== "Path Table") ?? detected[0] ?? "";
 }
 
+// An earlier session that holds a volume of its own, apart from the one the
+// disc opens into, is offered as a view named after its track:
+// "ISO 9660 (Track 2)". The track it belongs to, or null for any other view.
+function viewTrack(fs: string): number | null {
+  const m = /^ISO 9660 \(Track (\d+)\)$/.exec(fs);
+  return m ? Number(m[1]) : null;
+}
+
 // The one filesystem to extract when the sidebar selection names one.
 //
 // "Path Table" is an index of the ISO 9660 tree rather than a tree of its own,
@@ -1517,7 +1525,7 @@ function App() {
   // A file is "damaged" if its sector extent overlaps any missing-sector range.
   function isDamaged(entry: DiscEntry): boolean {
     if (entry.is_dir || entry.lba <= 0 || damagedTotal <= 0) return false;
-    if (!SECTOR_ADDRESSED_FS.has(activeFilesystem)) return false;
+    if (!SECTOR_ADDRESSED_FS.has(activeFilesystem) && viewTrack(activeFilesystem) === null) return false;
     // Zero-length files can't be damaged — nothing is ever read. Mastering
     // tools also leave junk in the extent field of 0-byte entries (nothing
     // dereferences it), so the LBA checks below would false-positive.
@@ -2550,14 +2558,17 @@ function App() {
       const sessions = [...new Set(tracks.map((t) => t.session))].sort((a, b) => a - b);
       const multiSession = sessions.length > 1;
 
-      const makeFsChildren = (): TreeNode[] =>
-        filesystems.map((fs) => ({
+      // A track with a volume of its own shows that one; the rest share the disc's.
+      const makeFsChildren = (track: number): TreeNode[] => {
+        const own = filesystems.filter((fs) => viewTrack(fs) === track);
+        return (own.length ? own : filesystems.filter((fs) => viewTrack(fs) === null)).map((fs) => ({
           name: fs,
           path: `__fs_${fs.toLowerCase().replace(/ /g, "_")}`,
           nodeType: "filesystem" as NodeType,
           children: null,
           expanded: false,
         }));
+      };
 
       const makeTrackNode = (t: TrackInfo): TreeNode => t.is_data
         ? {
@@ -2566,7 +2577,7 @@ function App() {
               : `Track ${String(t.number).padStart(2, "0")} — ${t.mode}`,
             path: `__track_${t.number}`,
             nodeType: "data_track",
-            children: makeFsChildren(),
+            children: makeFsChildren(t.number),
             expanded: true,
           }
         : {
@@ -3191,7 +3202,8 @@ function App() {
       // session has no filesystem to enter, so it still lists its tracks;
       // playing starts from a track, not from the session holding them.
       if (sessionTracks.some((t) => t.is_data) && !sessionTracks.some((t) => !t.is_data)) {
-        const firstFs = firstBrowsableFs(discFilesystems);
+        const firstFs = discFilesystems.find((fs) => sessionTracks.some((t) => viewTrack(fs) === t.number))
+          ?? firstBrowsableFs(discFilesystems);
         if (firstFs) {
           loadDirectory(imagePath, "/", firstFs, firstFs);
           return;
@@ -3235,7 +3247,8 @@ function App() {
     // than showing a one-row list of the track itself.
     if (path.startsWith("__track_")) {
       setSidebarPath(path);
-      const firstFs = firstBrowsableFs(discFilesystems);
+      const trackNum = parseInt(path.replace("__track_", ""), 10);
+      const firstFs = discFilesystems.find((fs) => viewTrack(fs) === trackNum) ?? firstBrowsableFs(discFilesystems);
       if (firstFs) loadDirectory(imagePath, "/", firstFs, firstFs);
       return;
     }
@@ -3283,7 +3296,7 @@ function App() {
   }
 
   function sectorLocationAction(path: string, filesystem: string | null) {
-    if (!imagePath || (filesystem && !["ISO 9660", "Joliet", "Rock Ridge", "High Sierra", "HFS"].includes(filesystem))) return [];
+    if (!imagePath || (filesystem && !["ISO 9660", "Joliet", "Rock Ridge", "High Sierra", "HFS"].includes(filesystem) && viewTrack(filesystem) === null)) return [];
     const image = imagePath;
     return [{ label: "Sector Location…", icon: "search" as IconName, run: () => setEntryTool({ imagePath: image, filePath: path, filesystem, kind: "location" }) }];
   }
@@ -4865,7 +4878,7 @@ underlying format specifications.`}</pre>
           {warn && <div className="warn">{localizeMessage(warn)}</div>}
           {folderDamage && viewMode === "filesystem" &&
             <div className="warn" title={folderDamage}>{tr("This folder is damaged. Only the part that could be read is shown.")}</div>}
-          {unlistedFolders.length > 0 && viewMode === "filesystem" && currentPath === "/" &&
+          {unlistedFolders.length > 0 && viewMode === "filesystem" && currentPath === "/" && viewTrack(activeFilesystem) === null &&
             <div className="warn">
               {tr("Folders this disc does not list in its normal view: {0}", unlistedFolders.length)}
               <div className="unlisted-folders">
