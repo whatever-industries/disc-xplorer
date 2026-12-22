@@ -6608,6 +6608,9 @@ fn collect_entries<T: ISO9660Reader>(fs: &ISO9660<T>, dir_path: &str, ns: NameSp
         let mut name = item.identifier().to_string();
         let open = continued.take();
         if matches!(name.as_str(), "\0" | "\x01" | "." | "..") { continue; }
+        // A folder with no name has the path of the folder holding it, so it
+        // would open as another copy of that one. Bleem! discs plant an empty one.
+        if name.is_empty() && matches!(item, DirectoryEntry::Directory(_)) { continue; }
 
         let header = item.header();
         if let DirectoryEntry::File(f) = &item {

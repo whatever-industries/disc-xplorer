@@ -1,4 +1,5 @@
 import { tr, localizeMessage, LANGUAGES, setLanguage } from "./i18n";
+import { shownName } from "./entryName";
 import { useLanguage } from "./useLanguage";
 import { useState, useCallback, useRef, useEffect } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
@@ -330,6 +331,13 @@ function firstBrowsableFs(detected: string[]): string {
 function viewTrack(fs: string): number | null {
   const m = /^ISO 9660 \(Track (\d+)\)$/.exec(fs);
   return m ? Number(m[1]) : null;
+}
+
+// What a data track holds: its own volume if it has one, else what the disc
+// opens into, which the other tracks share.
+function trackFilesystems(detected: string[], track: number): string[] {
+  const own = detected.filter((fs) => viewTrack(fs) === track);
+  return own.length ? own : detected.filter((fs) => viewTrack(fs) === null);
 }
 
 // The one filesystem to extract when the sidebar selection names one.
@@ -763,7 +771,7 @@ function TreeItem({
             volume label when it has one, otherwise the file name. The file name is
             still shown in the path bar above the tree, so nothing is lost. */}
         <span className="tree-label" title={node.nodeType === "root" ? node.name : undefined}>
-          {node.nodeType === "root" && volumeLabel ? volumeLabel : node.name}
+          {node.nodeType === "root" && volumeLabel ? volumeLabel : shownName(node.name)}
         </span>
       </div>
       {(alwaysExpanded || node.expanded) && node.children && (
@@ -2069,7 +2077,7 @@ function App() {
     // count it as a disc that needs attention.
     const checkReport = () => {
       if (report.failed_count === 0) return;
-      const shown = report.failed.slice(0, 20).map(f => `${f.path}: ${f.error}`).join("; ");
+      const shown = report.failed.slice(0, 20).map(f => `${shownName(f.path)}: ${f.error}`).join("; ");
       throw new Error(`Files that could not be extracted: ${report.failed_count} — ${shown}${report.failed_count > 20 ? "; …" : ""}`);
     };
     for (const t of targets) {
@@ -2558,17 +2566,14 @@ function App() {
       const sessions = [...new Set(tracks.map((t) => t.session))].sort((a, b) => a - b);
       const multiSession = sessions.length > 1;
 
-      // A track with a volume of its own shows that one; the rest share the disc's.
-      const makeFsChildren = (track: number): TreeNode[] => {
-        const own = filesystems.filter((fs) => viewTrack(fs) === track);
-        return (own.length ? own : filesystems.filter((fs) => viewTrack(fs) === null)).map((fs) => ({
+      const makeFsChildren = (track: number): TreeNode[] =>
+        trackFilesystems(filesystems, track).map((fs) => ({
           name: fs,
           path: `__fs_${fs.toLowerCase().replace(/ /g, "_")}`,
           nodeType: "filesystem" as NodeType,
           children: null,
           expanded: false,
         }));
-      };
 
       const makeTrackNode = (t: TrackInfo): TreeNode => t.is_data
         ? {
@@ -3015,19 +3020,20 @@ function App() {
   // within it — only that filesystem is extracted, because that is what the user
   // pointed at. At the disc, session or track level the whole disc is taken.
   //
-  // `withAudio: false` is the data track's own download button: that row is
-  // asking for the files on that track, not for the disc's music as well.
-  async function dumpContents(opts: { withAudio?: boolean } = {}) {
+  // `track` is that data track's own download button: the row is asking for the
+  // files on that track, not for another session's or the disc's music as well.
+  async function dumpContents(opts: { track?: number } = {}) {
     if (!imagePath) return;
-    const { withAudio = true } = opts;
+    const { track } = opts;
 
     const inFilesystem = sidebarPath.startsWith("__fs_") || sidebarPath.startsWith("/");
     const scoped = inFilesystem && activeFilesystem
       ? [scopedTarget(activeFilesystem, discFilesystems)]
       : null;
-    const targets = scoped ?? distinctFilesystems(discFilesystems);
+    const targets = track !== undefined ? distinctFilesystems(trackFilesystems(discFilesystems, track))
+      : scoped ?? distinctFilesystems(discFilesystems);
     // Audio extraction uses image tracks at disc scope.
-    const audioTracks = physicalDiscActive || scoped || !withAudio ? [] : cueTracks.filter((t) => !t.is_data);
+    const audioTracks = physicalDiscActive || scoped || track !== undefined ? [] : cueTracks.filter((t) => !t.is_data);
 
     // Nothing to walk and nothing to rip: say so rather than opening a progress
     // window that flashes "Finished" over an empty folder.
@@ -3046,7 +3052,9 @@ function App() {
     // One filesystem keeps the flat layout; several would collide, so each gets
     // its own folder. Tracks stay clear of the disc's files, except on an audio
     // disc where there are none to collide with.
-    const multi = targets.length > 1;
+    // An earlier session's volume does too: the disc's folder is named after,
+    // and may already hold, the volume the disc opens into.
+    const multi = targets.length > 1 || (track !== undefined && targets.some((t) => viewTrack(t.pass) !== null));
     const audioDir = targets.length > 0 ? `${discDir}/Audio Tracks` : discDir;
 
     const run = async (xaMode: number) => {
@@ -3248,7 +3256,7 @@ function App() {
     if (path.startsWith("__track_")) {
       setSidebarPath(path);
       const trackNum = parseInt(path.replace("__track_", ""), 10);
-      const firstFs = discFilesystems.find((fs) => viewTrack(fs) === trackNum) ?? firstBrowsableFs(discFilesystems);
+      const firstFs = firstBrowsableFs(trackFilesystems(discFilesystems, trackNum));
       if (firstFs) loadDirectory(imagePath, "/", firstFs, firstFs);
       return;
     }
@@ -3320,7 +3328,7 @@ function App() {
     if (node.nodeType === "dir" && !node.path.startsWith("__")) {
       openDownloadMenu(e, [{ label: "Download", run: () => {
         (async () => {
-          const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", node.name) }) as string | null;
+          const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", shownName(node.name)) }) as string | null;
           if (!base) return;
           const count = await countXaIn(node.path, activeFilesystem || null);
           withXaChoice(count, (xaMode) => runExtraction("save_directory", { imagePath, dirPath: node.path, destPath: `${base}/${hostName(node.name)}`, filesystem: activeFilesystem || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true));
@@ -3329,7 +3337,7 @@ function App() {
     } else if (node.nodeType === "filesystem") {
       openDownloadMenu(e, [{ label: "Download", run: () => {
         (async () => {
-          const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", node.name) }) as string | null;
+          const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", shownName(node.name)) }) as string | null;
           if (!base) return;
           const count = await countXaIn("/", node.name || null);
           withXaChoice(count, (xaMode) => runExtraction("save_directory", { imagePath, dirPath: "/", destPath: `${base}/${hostName(node.name)}`, filesystem: node.name || null, appleDouble: forkModeRef.current === "appledouble", xaMode }, true));
@@ -3390,13 +3398,13 @@ function App() {
     const name = hostName(entryPath.split("/").pop() || imageName);
 
     if (entry.is_dir) {
-      const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", entry.name) }) as string | null;
+      const base = defaultDownloadPath || await open({ directory: true, title: tr("Choose destination for \"{0}\"", shownName(entry.name)) }) as string | null;
       if (!base) return;
       await runExtraction("save_directory", { imagePath, dirPath: entryPath, destPath: `${base}/${name}`, filesystem, appleDouble: forkModeRef.current === "appledouble", xaMode }, true);
     } else {
       const destPath = defaultDownloadPath
         ? `${defaultDownloadPath}/${name}`
-        : await save({ defaultPath: entry.name });
+        : await save({ defaultPath: name });
       if (!destPath) return;
       const ok = await runExtraction("save_file", { imagePath, filePath: entryPath, destPath, filesystem, appleDouble: forkModeRef.current === "appledouble", xaMode }, false);
       // The record on the disc holds zero bytes — tell the user the empty
@@ -3530,7 +3538,7 @@ function App() {
     : [
         { label: imageName || "Root", path: "/" },
         ...currentPath.split("/").filter(Boolean).map((part, i, arr) => ({
-          label: part,
+          label: shownName(part),
           path: "/" + arr.slice(0, i + 1).join("/"),
         })),
       ];
@@ -3987,7 +3995,7 @@ function App() {
                       }}
                       title={tr("Go to folder")}
                     >
-                      <span className="damage-file-path">{f.path}</span>
+                      <span className="damage-file-path">{shownName(f.path)}</span>
                       <span className="damage-file-meta">LBA {f.lba} · {f.size.toLocaleString()} B</span>
                     </div>
                   ))}
@@ -4606,7 +4614,7 @@ underlying format specifications.`}</pre>
                   <div className="damage-list">
                     {extractFailures.failed.map((f, i) => (
                       <div key={i} className="extract-failure">
-                        <span className="damage-file-path">{f.path}</span>
+                        <span className="damage-file-path">{shownName(f.path)}</span>
                         <span className="extract-failure-reason">{localizeMessage(f.error)}</span>
                       </div>
                     ))}
@@ -4617,7 +4625,7 @@ underlying format specifications.`}</pre>
                 </div>
                 <div className="modal-footer">
                   <button className="btn-open btn-open-secondary"
-                    onClick={() => navigator.clipboard.writeText(extractFailures.failed.map(f => `${f.path}\t${f.error}`).join("\n"))}>{tr("Copy log")}</button>
+                    onClick={() => navigator.clipboard.writeText(extractFailures.failed.map(f => `${shownName(f.path)}\t${f.error}`).join("\n"))}>{tr("Copy log")}</button>
                   <button className="btn-open" onClick={() => setShowExtractModal(false)}>{tr("Close")}</button>
                 </div>
               </>
@@ -4692,7 +4700,7 @@ underlying format specifications.`}</pre>
               <span className="modal-title">{tr("Empty file")}</span>
             </div>
             <div className="modal-body">
-              {tr("{0} holds 0 bytes on the disc, so the saved file is empty.", emptyFileNotice)}<br />{tr("This is how it was mastered — not a damaged or failed download.")}</div>
+              {tr("{0} holds 0 bytes on the disc, so the saved file is empty.", shownName(emptyFileNotice))}<br />{tr("This is how it was mastered — not a damaged or failed download.")}</div>
             <div className="modal-footer" style={{ justifyContent: "center", alignItems: "center", gap: 16 }}>
               <button className="btn-open" onClick={() => setEmptyFileNotice(null)}>{tr("CLOSE")}</button>
               <label className="empty-notice-skip">
@@ -4932,7 +4940,11 @@ underlying format specifications.`}</pre>
                           { label: "Download", run: () => saveAudioTrack(entry) },
                           { label: "Copy name", run: () => { navigator.clipboard?.writeText(cdTextTitle(entry.track_number) ?? entry.name); } },
                         ]); }}
-                        onDoubleClick={() => entry.is_data && imagePath && loadDirectory(imagePath, "/")}
+                        onDoubleClick={() => {
+                          if (!entry.is_data || !imagePath) return;
+                          const fs = firstBrowsableFs(trackFilesystems(discFilesystems, entry.track_number)) || undefined;
+                          loadDirectory(imagePath, "/", fs, fs);
+                        }}
                       >
                         <td className="col-name">
                           {entry.is_data ? (
@@ -4958,7 +4970,7 @@ underlying format specifications.`}</pre>
                         {showTrackSave && (
                           <td className="col-save">
                             {entry.is_data
-                              ? <button className="btn-save" title={tr("Extract this track's files to a folder")} onClick={() => dumpContents({ withAudio: false })}><Icon name="download" /></button>
+                              ? <button className="btn-save" title={tr("Extract this track's files to a folder")} onClick={() => dumpContents({ track: entry.track_number })}><Icon name="download" /></button>
                               : <button className="btn-save" title={tr("Save audio track")} onClick={() => saveAudioTrack(entry)}><Icon name="download" /></button>}
                           </td>
                         )}
@@ -4989,21 +5001,21 @@ underlying format specifications.`}</pre>
                             if (filesystem === activeFilesystem || !activeFilesystem) loadDirectory(imagePath, entryPath);
                             else loadDirectory(imagePath, entryPath, "ISO 9660", "ISO 9660");
                           } else if (isNestedImage(entry.name)) {
-                            setStatusText(`Extracting ${entry.name}…`);
+                            setStatusText(`Extracting ${shownName(entry.name)}…`);
                             invoke<string>("extract_nested_image", { imagePath, filePath: entryPath, filesystem: activeFilesystem || null })
                               .then((tempPath) => openImageAtPath(tempPath))
                               .catch((e) => setStatusText(String(e)));
                           } else if (isPreviewable(entry.name)) {
-                            setStatusText(`Opening ${entry.name}…`);
+                            setStatusText(`Opening ${shownName(entry.name)}…`);
                             invoke("open_file_preview", { imagePath, filePath: entryPath, filesystem: activeFilesystem || null })
-                              .then(() => setStatusText(`Opened ${entry.name} (read-only preview)`))
+                              .then(() => setStatusText(`Opened ${shownName(entry.name)} (read-only preview)`))
                               .catch((e) => setStatusText(String(e)));
                           }
                         }}
                       >
                         <td className="col-name">
                           <span className="entry-icon"><Icon name={entry.is_dir ? "folder" : fileIcon(entry.name)} /></span>
-                          {entry.name}
+                          {shownName(entry.name)}
                           {isDamaged(entry) && (
                             <span className="entry-damaged" title={tr("Located in unreadable/missing sectors — may be incomplete or corrupt when extracted")}>
                               <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">

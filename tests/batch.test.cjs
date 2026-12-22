@@ -25,7 +25,7 @@ function harness(items = [], overrides = {}) {
     const c = { bxPlan: plan, bxScanning: false, bxRunning: false, bxScanRef: { current: 0 }, bxReadyPlanRef: { current: plan },
         batchPlan: null, batchScanning: false, convRunning: false, batchScanRef: { current: 0 }, batchReadyPlanRef: { current: null },
         batchSrcs: ['/source'], batchOut: '/output', batchKeys: '', batchRecursive: true, batchConflict: 'rename', batchTarget: 'auto',
-        fmtBytes: String, TextEncoder, Channel: class { constructor(onmessage) { this.onmessage = onmessage; } },
+        fmtBytes: String, shownName: s => s, TextEncoder, Channel: class { constructor(onmessage) { this.onmessage = onmessage; } },
         localStorage: { removeItem: () => { } }, batchLogLine: () => { }, summariseBatch: () => ({ text: 'done', failed: false }),
         runConversionJobs: async (jobs) => { state.jobs = jobs; return jobs; }, bxSrcs: ['/source'], bxOut: '/output', bxRecursive: true, bxConflict: 'rename', bxAudio: 'with', xaDefault: 'ask',
         bxCancelRef: { current: false }, extractCancelRef: { current: false }, forkModeRef: { current: 'appledouble' }, audioFormat: 'wav', gapMode: 'previous',

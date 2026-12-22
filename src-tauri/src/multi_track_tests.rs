@@ -191,3 +191,19 @@ fn a_gdi_that_numbers_its_main_area_from_zero_is_not_read_from_the_cd_area() {
     fs::write(&gdi, "3\n1 0 4 2352 1.bin 0\n3 45000 4 2352 3.bin 0\n5 50000 4 2352 5.bin 0\n").unwrap();
     assert_eq!(browse(&gdi), expect("GAME", &[("GAME.BIN", "third")]));
 }
+
+#[test]
+fn a_folder_with_no_name_is_not_listed_but_an_odd_file_name_is() {
+    let dir = Scratch::new();
+    let mut bytes = track(0, 60, Some(("BLEEM", 28, &[("\n", 40), ("SET.INI", 41)])), &[(40, "first"), (41, "other")]);
+    // After "." and "..", put the empty hidden folder a Bleem! disc has.
+    let at = 28 * 2352 + 16 + 2 * record(&[0], 28, 2048, true).len();
+    let mut nameless = record(&[], 0, 0, true);
+    nameless[25] = 3;
+    bytes.copy_within(at..28 * 2352 + 16 + 2048 - nameless.len(), at + nameless.len());
+    bytes[at..at + nameless.len()].copy_from_slice(&nameless);
+    fs::write(dir.0.join("1.bin"), bytes).unwrap();
+    let cue = dir.0.join("disc.cue");
+    fs::write(&cue, "FILE \"1.bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\n").unwrap();
+    assert_eq!(browse(&cue), expect("BLEEM", &[("\n", "first"), ("SET.INI", "other")]));
+}
