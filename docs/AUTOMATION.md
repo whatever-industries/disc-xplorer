@@ -20,8 +20,11 @@ The executable is `src-tauri/target/release/disc-xplorer-cli` relative to the re
 ## Command line
 
 ```sh
+disc-xplorer-cli list-images /images --name "*.cue"
 disc-xplorer-cli inspect-image "/images/Prototype A.cue"
 disc-xplorer-cli list-entries "/images/Prototype A.cue" --directory / --limit 25
+disc-xplorer-cli find-files "/images/Prototype A.cue" "*.txt"
+disc-xplorer-cli read-file "/images/Prototype A.cue" /README.TXT --length 4096
 disc-xplorer-cli disc-dates "/images/Prototype A.cue"
 disc-xplorer-cli file-hashes "/images/Prototype A.cue" /GAME.BIN
 disc-xplorer-cli file-location "/images/Prototype A.cue" /GAME.BIN
@@ -54,7 +57,11 @@ MCP uses the underscore equivalents of CLI command names. For example, call `com
 
 ## Interpreting results
 
-- **Directory listings and comparisons** operate one directory at a time. Use `next_offset` as the next `offset` and list subdirectories separately. Select a specific filesystem by name where an image has more than one.
+- **Directory listings and comparisons** operate one directory at a time. Use `next_offset` as the next `offset` and list subdirectories separately. A name that is not in the `filesystems` list from `inspect-image` is refused with `unknown_filesystem`, which names the ones available. One disc can hold several filesystems with different files, such as `ISO 9660 (Track 2)` for an earlier session.
+- **Damage:** a `damage` note on a listing means part of that directory could not be read. A comparison marks an entry missing from a damaged directory `not_verified` instead of `only_in_a` or `only_in_b`.
+- **Image searches** cover every root by default, or one folder. Links are not followed, and BIN files that a listed CUE opens are left out.
+- **File searches** match part of a name, or a whole name with `*` and `?`, ignoring case. `complete: false` means a directory was damaged or the scan reached its entry limit.
+- **File contents** come back as text when they are UTF-8 and as hexadecimal otherwise, up to 64 KiB at a time. Zero bytes padding the end of text are counted in `zero_padding_bytes` rather than returned. Use `next_offset` to continue.
 - **File comparisons** report metadata matches by default. Use `--verify-contents` for SHA-256 comparisons of same-sized files. A `not_verified` entry means a read failed or the page exceeded its hash budget. The default budget is 128 MiB.
 - **Sector comparisons** compare raw sector bytes at corresponding LBAs, independent of filesystem metadata. Follow `next_lba` to continue a bounded scan. A sector present in only one image is reported as a difference. CUE and NRG sector addresses are relative to the first data track.
 - **Dates** retain on-disc calendar times and PVD offsets where recorded. A result with `complete: false` indicates that a directory could not be read or the scan reached its entry limit.

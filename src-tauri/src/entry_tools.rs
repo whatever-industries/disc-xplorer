@@ -409,6 +409,36 @@ pub(super) fn hash_file_for_automation(image: String, path: String, filesystem: 
     hash_file_with_limit(image, path, filesystem, 0, Arc::new(AtomicBool::new(false)), &mut |_| {}, byte_limit)
 }
 
+/// Up to `length` decoded bytes of a file from `offset`, whether more follow,
+/// and the file's listed size. Stops decoding once it has them.
+#[cfg(feature = "automation")]
+pub(super) fn read_file_range(image: String, path: String, filesystem: Option<String>, offset: u64, length: usize) -> Result<(Vec<u8>, bool, u64), String> {
+    struct Range { skip: u64, length: usize, bytes: Vec<u8>, more: bool }
+    impl Write for Range {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let skipped = self.skip.min(data.len() as u64) as usize;
+            self.skip -= skipped as u64;
+            let rest = &data[skipped..];
+            let take = rest.len().min(self.length - self.bytes.len());
+            self.bytes.extend_from_slice(&rest[..take]);
+            if take < rest.len() {
+                self.more = true;
+                return Err(io::Error::other("Range complete."));
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let (parent, leaf) = path.rsplit_once('/').unwrap_or(("/", &path));
+    let list = list_disc_contents(image.clone(), if parent.is_empty() { "/".into() } else { parent.into() }, filesystem.clone(), true)?;
+    let entry = list.iter().find(|e| e.name == leaf).ok_or("File not found")?;
+    if entry.is_dir { return Err("This is a directory. List it instead.".into()); }
+    let mut range = Range { skip: offset, length, bytes: Vec::new(), more: false };
+    let read = dispatch_single_file(image, path, filesystem, &mut Output::Stream(&mut range));
+    if !range.more { read?; }
+    Ok((range.bytes, range.more, entry.size_bytes))
+}
+
 fn hash_file_with_limit(image: String, path: String, filesystem: Option<String>, mode: u8, cancel: Arc<AtomicBool>, progress: &mut dyn FnMut(u64), byte_limit: u64) -> Result<HashResult, String> {
     if cancel.load(Ordering::Relaxed) { return Err("Hash calculation cancelled.".into()); }
     if mode > XA_RAW { return Err("Invalid XA extraction mode.".into()); }
