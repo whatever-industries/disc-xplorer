@@ -148,6 +148,34 @@ fn a_damaged_archive_leaves_an_existing_file_alone() {
     kept(zip_archive::ZipArchive::open(&zip).unwrap().extract_file("/zstd.txt", dest_text));
 }
 
+#[cfg(unix)]
+#[test]
+fn an_existing_file_is_safe_behind_a_link_and_in_a_locked_folder() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let half = |out: &mut dyn std::io::Write| { out.write_all(b"half").map_err(|e| e.to_string())?; Err("bad sector".to_string()) };
+    let whole = |out: &mut dyn std::io::Write| out.write_all(b"new").map_err(|e| e.to_string());
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let (file, link) = (folder.join("file.txt"), scratch.0.join("link.txt"));
+    fs::write(&file, b"keep me").unwrap();
+    symlink(&file, &link).unwrap();
+
+    assert!(entry_tools::write_to_path(link.to_str().unwrap(), half).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"keep me");
+    entry_tools::write_to_path(link.to_str().unwrap(), whole).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"new");
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    // The file could be written, but there is nowhere to prepare its successor.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = entry_tools::write_to_path(file.to_str().unwrap(), half);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(refused.is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"new");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+}
+
 #[test]
 fn a_zip_index_that_ends_early_is_reported() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extraction");

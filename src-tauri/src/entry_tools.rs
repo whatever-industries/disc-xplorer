@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 // get created after a successful copy. A copy that fails partway is removed: a
 // truncated file under its real name looks like a good one.
 pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<(), String> {
-    struct LazyFile<'a> { path: &'a str, file: Option<File>, partial: Option<PathBuf>, failed: Option<String> }
+    struct LazyFile<'a> { path: &'a str, file: Option<File>, partial: Option<(PathBuf, PathBuf)>, failed: Option<String> }
     impl LazyFile<'_> {
         fn open(&mut self) -> io::Result<&mut File> {
             if self.file.is_none() {
@@ -28,15 +28,15 @@ pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Res
         fn create(&mut self) -> io::Result<File> {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = Path::new(self.path);
-            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) { return File::create(path); }
+            if !path.is_file() { return File::create(path); }
+            // A link stays, and the file it leads to is the one replaced.
+            let path = fs::canonicalize(path)?;
             // Read-only and locked files are still refused.
-            fs::OpenOptions::new().write(true).open(path)?;
+            fs::OpenOptions::new().write(true).open(&path)?;
             let partial = path.with_file_name(format!(".dx-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            match fs::OpenOptions::new().write(true).create_new(true).open(&partial) {
-                Ok(file) => { self.partial = Some(partial); Ok(file) }
-                // The folder takes no new files, but this one may still be written.
-                Err(_) => File::create(path),
-            }
+            let file = fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+            self.partial = Some((partial, path));
+            Ok(file)
         }
     }
     impl Write for LazyFile<'_> {
@@ -54,13 +54,13 @@ pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Res
     }
     let mut out = LazyFile { path, file: None, partial: None, failed: None };
     if let Err(error) = copy(&mut out) {
-        let written = out.partial.as_deref().unwrap_or(Path::new(path));
+        let written = out.partial.as_ref().map_or(Path::new(path), |(partial, _)| partial);
         if out.file.take().is_some() && written.is_file() { let _ = fs::remove_file(written); }
         return Err(out.failed.unwrap_or(error));
     }
     out.open().map_err(|e| format!("Cannot create output: {e}"))?;
     drop(out.file.take());
-    if let Some(partial) = &out.partial {
+    if let Some((partial, path)) = &out.partial {
         if let Ok(old) = fs::metadata(path) { let _ = fs::set_permissions(partial, old.permissions()); }
         fs::rename(partial, path).map_err(|e| {
             let _ = fs::remove_file(partial);
