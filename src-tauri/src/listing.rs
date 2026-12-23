@@ -22,6 +22,14 @@ pub(crate) fn read_vec(reader: &mut (impl Read + ?Sized), len: u64) -> io::Resul
     Ok(out)
 }
 
+/// Copy exactly `len` bytes without holding them all in memory.
+pub(crate) fn copy_exact(reader: &mut (impl Read + ?Sized), len: u64, out: &mut dyn io::Write) -> io::Result<()> {
+    if io::copy(&mut reader.take(len), out)? < len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the image ends before this data does"));
+    }
+    Ok(())
+}
+
 thread_local! {
     static DAMAGE: RefCell<Option<String>> = const { RefCell::new(None) };
 }

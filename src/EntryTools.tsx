@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { tr, localizeMessage } from "./i18n";
+import { shownName } from "./entryName";
 
 export interface EntryToolRequest {
   imagePath: string;
@@ -88,7 +89,7 @@ export function EntryTools({ request, onClose }: { request: EntryToolRequest; on
       }}>
       <div className="modal-header"><span className="modal-title" id="entry-tool-title">{title}</span></div>
       <div className="modal-body" aria-live="polite">
-        <div className="disc-info-name">{request.filePath}</div>
+        <div className="disc-info-name">{shownName(request.filePath)}</div>
         {hashesRequested && request.isXa && <p>{tr("Format")}: {tr(mode)}</p>}
         {running && <p><span className="extract-spinner" /> {hashesRequested ? tr("Calculating hashes… {0} bytes read", bytes.toLocaleString()) : tr("Loading…")}</p>}
         {error && <p className="disc-info-error">{error}</p>}

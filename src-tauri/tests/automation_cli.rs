@@ -192,6 +192,161 @@ fn cli_reports_scan_continuation_and_both_directions_of_a_length_mismatch() {
     }
 }
 
+/// Two folders deep, with text, binary and a folder leading back to the root.
+fn tree() -> Vec<u8> {
+    let mut bytes = iso(b'a');
+    let (root, sub) = (24 * SECTOR, 26 * SECTOR);
+    let text = "Größe: 5\r\n".repeat(8);
+    for (mut at, entries) in [
+        (root, vec![
+            record(&[0], 24, SECTOR as u32, 2),
+            record(&[1], 24, SECTOR as u32, 2),
+            record(b"A.BIN;1", 32, 3, 0),
+            record(b"SUB", 26, SECTOR as u32, 2),
+        ]),
+        (sub, vec![
+            record(&[0], 26, SECTOR as u32, 2),
+            record(&[1], 24, SECTOR as u32, 2),
+            record(b"DATA.BIN;1", 34, 4, 0),
+            record(b"LOOP", 26, SECTOR as u32, 2),
+            record(b"PADDED.INI;1", 35, 16, 0),
+            record(b"README.TXT;1", 33, text.len() as u32, 0),
+        ]),
+    ] {
+        bytes[at..at + SECTOR].fill(0);
+        for entry in entries {
+            bytes[at..at + entry.len()].copy_from_slice(&entry);
+            at += entry.len();
+        }
+    }
+    bytes[33 * SECTOR..33 * SECTOR + text.len()].copy_from_slice(text.as_bytes());
+    bytes[35 * SECTOR..35 * SECTOR + 16].copy_from_slice(b"KEY=1\r\n\0\0\0\0\0\0\0\0\0");
+    bytes[34 * SECTOR..34 * SECTOR + 4].copy_from_slice(&[0, 1, 0xfe, 0xff]);
+    bytes
+}
+
+#[test]
+fn an_unknown_filesystem_is_refused_instead_of_opening_the_default_one() {
+    let fixture = Fixture::new();
+    let a = fixture.image("a.iso", &iso(b'a'));
+    let named = |command: &str, name: &str, file: bool, ok: bool| {
+        let paths = if file { vec![a.as_path(), Path::new("/A.BIN")] } else { vec![a.as_path()] };
+        response(cli(command, &paths, &["--filesystem", name]), ok)
+    };
+    for (command, file) in [("list-entries", false), ("disc-dates", false), ("file-hashes", true), ("file-location", true), ("read-file", true)] {
+        named(command, "ISO 9660", file, true);
+        let refused = named(command, "Made Up FS", file, false);
+        assert_eq!(refused["error"]["code"], "unknown_filesystem", "{command}");
+        assert!(refused["error"]["message"].as_str().unwrap().contains("ISO 9660"), "{command}");
+    }
+    let refused = response(cli("compare-directories", &[&a, &a], &["--filesystem-b", "Made Up FS"]), false);
+    assert_eq!(refused["error"]["code"], "unknown_filesystem");
+}
+
+#[test]
+fn damage_is_reported_and_never_passed_off_as_a_missing_file() {
+    let fixture = Fixture::new();
+    let whole = fixture.image("whole.iso", &iso(b'a'));
+    // The folder is listed as two sectors long, and the image ends after one.
+    let mut bytes = iso(b'a');
+    both32(&mut bytes, 16 * SECTOR + 158, 47);
+    both32(&mut bytes, 16 * SECTOR + 166, 2 * SECTOR as u32);
+    let one = [record(&[0], 47, 2 * SECTOR as u32, 2), record(&[1], 47, 2 * SECTOR as u32, 2), record(b"A.BIN;1", 32, 3, 0)].concat();
+    bytes[47 * SECTOR..47 * SECTOR + one.len()].copy_from_slice(&one);
+    let cut = fixture.image("cut.iso", &bytes);
+
+    assert!(response(cli("list-entries", &[&whole], &[]), true)["result"]["damage"].is_null());
+    let listed = response(cli("list-entries", &[&cut], &[]), true);
+    assert_eq!(listed["result"]["entries"][0]["name"], "A.BIN");
+    assert!(listed["result"]["damage"].is_string(), "{listed}");
+    let found = response(cli("find-files", &[&cut, Path::new("A")], &[]), true);
+    assert_eq!(found["result"]["complete"], false);
+    assert_eq!(found["result"]["damaged_directories"][0]["path"], "/");
+
+    for (a, b) in [(&whole, &cut), (&cut, &whole)] {
+        let compared = response(cli("compare-directories", &[a, b], &[]), true);
+        let rows = compared["result"]["entries"].as_array().unwrap();
+        assert_eq!(rows[0]["status"], "same_metadata");
+        assert_eq!(rows[1]["name"], "EMPTY");
+        assert_eq!(rows[1]["status"], "not_verified");
+        assert!(rows[1]["issue"].as_str().unwrap().contains("damaged"));
+    }
+}
+
+#[test]
+fn files_are_found_by_name_and_read_a_page_at_a_time() {
+    let fixture = Fixture::new();
+    let disc = fixture.image("disc.iso", &tree());
+    let find = |name: &str, more: &[&str]| response(cli("find-files", &[&disc, Path::new(name)], more), true)["result"].clone();
+    let paths = |found: &Value| found["matches"].as_array().unwrap().iter().map(|m| m["path"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(paths(&find("*.bin", &[])), ["/A.BIN", "/SUB/DATA.BIN"]);
+    assert_eq!(paths(&find("read", &[])), ["/SUB/README.TXT"]);
+    assert_eq!(paths(&find("?.BIN", &[])), ["/A.BIN"]);
+    assert_eq!(paths(&find("*.bin", &["--directory", "/SUB"])), ["/SUB/DATA.BIN"]);
+    let page = find("*.bin", &["--limit", "1"]);
+    assert_eq!((page["total_found"].as_u64(), page["next_offset"].as_u64()), (Some(2), Some(1)));
+    assert_eq!(paths(&find("*.bin", &["--limit", "1", "--offset", "1"])), ["/SUB/DATA.BIN"]);
+    // The folder that leads back to itself is reported, not followed.
+    let all = find("*", &[]);
+    assert_eq!(all["complete"], false);
+    assert_eq!(all["damaged_directories"][0]["path"], "/SUB/LOOP");
+
+    let read = |file: &str, more: &[&str]| response(cli("read-file", &[&disc, Path::new(file)], more), true)["result"].clone();
+    let text = "Größe: 5\r\n".repeat(8);
+    let whole = read("/SUB/README.TXT", &[]);
+    assert_eq!((whole["encoding"].as_str(), whole["content"].as_str()), (Some("utf-8"), Some(text.as_str())));
+    assert_eq!(whole["file_size"], text.len());
+    assert!(whole["next_offset"].is_null());
+    // Three bytes end inside the ö, which moves to the next page.
+    let (mut joined, mut offset) = (String::new(), Some(0));
+    while let Some(at) = offset {
+        let page = read("/SUB/README.TXT", &["--length", "3", "--offset", &at.to_string()]);
+        assert_eq!(page["encoding"], "utf-8", "{page}");
+        joined += page["content"].as_str().unwrap();
+        offset = page["next_offset"].as_u64();
+    }
+    assert_eq!(joined, text);
+    let binary = read("/SUB/DATA.BIN", &["--offset", "1"]);
+    assert_eq!((binary["encoding"].as_str(), binary["content"].as_str()), (Some("hex"), Some("01feff")));
+    let padded = read("/SUB/PADDED.INI", &[]);
+    assert_eq!((padded["content"].as_str(), padded["zero_padding_bytes"].as_u64()), (Some("KEY=1\r\n"), Some(9)));
+    assert_eq!(read("/SUB/PADDED.INI", &["--offset", "7"])["encoding"], "hex");
+    // Hexadecimal is the bytes asked for, even if they end inside a character.
+    let raw = read("/SUB/README.TXT", &["--hex", "--length", "3"]);
+    assert_eq!((raw["content"].as_str(), raw["next_offset"].as_u64()), (Some("4772c3"), Some(3)));
+    assert_eq!(read("/A.BIN", &["--hex"])["content"], "616161");
+    assert_eq!(read("/A.BIN", &["--offset", "99"])["bytes_returned"], 0);
+    for (file, more) in [("/SUB", &[][..]), ("/NOPE", &[]), ("/A.BIN", &["--length", "0"]), ("/A.BIN", &["--length", "65537"])] {
+        response(cli("read-file", &[&disc, Path::new(file)], more), false);
+    }
+}
+
+#[test]
+fn images_are_listed_once_per_disc_and_links_are_not_followed() {
+    let fixture = Fixture::new();
+    fixture.image("notes.txt", b"");
+    fixture.image("._hidden.iso", b"");
+    fixture.image("alone.bin", b"1");
+    let inner = fixture.0.join("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::write(inner.join("Disc (Track 1).bin"), b"").unwrap();
+    fs::write(inner.join("Disc.cue"), "FILE \"disc (track 1).BIN\" BINARY\n").unwrap();
+    // This cue is refused, so the track it names stays on the list.
+    let broken = fixture.0.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("Half (Track 1).bin"), b"").unwrap();
+    fs::write(broken.join("Half.cue"), "FILE \"Half (Track 1).bin\" BINARY\nFILE \"Half (Track 2).bin\" BINARY\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&fixture.0, inner.join("again")).unwrap();
+    let names = |more: &[&str]| response(cli("list-images", &[&fixture.0], more), true)["result"]["images"]
+        .as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(names(&[]), ["alone.bin", "Half (Track 1).bin", "Half.cue", "Disc.cue"]);
+    assert_eq!(names(&["--recursive", "false"]), ["alone.bin"]);
+    assert_eq!(names(&["--name", "*.CUE"]), ["Half.cue", "Disc.cue"]);
+    assert_eq!(names(&["--name", "disc*.bin"]), ["Disc (Track 1).bin"]);
+    assert_eq!(response(cli("list-images", &[], &[]), false)["error"]["code"], "invalid_argument");
+}
+
 struct McpProcess {
     child: Child,
     stdin: ChildStdin,
@@ -267,7 +422,7 @@ fn mcp_discovers_read_only_tools_and_enforces_roots_and_cue_companions() {
     server.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     let reply = server.call(2, "tools/list", json!({}));
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 12);
     assert!(tools
         .iter()
         .all(|tool| tool["annotations"]["readOnlyHint"] == true));
@@ -295,6 +450,13 @@ fn mcp_discovers_read_only_tools_and_enforces_roots_and_cue_companions() {
         response["result"]["structuredContent"]["error"]["code"],
         "outside_root"
     );
+
+    let listed = server.call(9, "tools/call", json!({ "name": "list_images", "arguments": {} }));
+    let images = &listed["result"]["structuredContent"]["result"]["images"];
+    assert_eq!(images.as_array().unwrap().len(), 1);
+    assert_eq!(images[0]["name"], "inside.iso");
+    let refused = server.call(10, "tools/call", json!({ "name": "list_images", "arguments": { "directory": outside.0 } }));
+    assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "outside_root");
 
     let cue = root.image(
         "outside.cue",
@@ -346,6 +508,18 @@ fn mcp_discovers_read_only_tools_and_enforces_roots_and_cue_companions() {
             result["result"]["structuredContent"]["error"]["code"],
             "outside_root"
         );
+
+        // The BIN is a link inside the root; its companion leads outside.
+        fs::create_dir(root.0.join("data")).unwrap();
+        fs::write(root.0.join("data/Real.bin"), vec![0; 2352]).unwrap();
+        std::os::unix::fs::symlink(root.0.join("data/Real.bin"), root.0.join("Track.bin")).unwrap();
+        std::os::unix::fs::symlink(&denied, root.0.join("Track.sub")).unwrap();
+        let cue = root.image(
+            "linked.cue",
+            b"FILE \"Track.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n",
+        );
+        let result = server.call(11, "tools/call", json!({ "name": "inspect_image", "arguments": { "image": cue } }));
+        assert_eq!(result["result"]["structuredContent"]["error"]["code"], "outside_root");
 
         std::os::unix::fs::symlink(&denied, allowed.with_extension("sbi")).unwrap();
         let result = server.call(

@@ -13,15 +13,41 @@ use std::time::{Duration, Instant};
 // get created after a successful copy. A copy that fails partway is removed: a
 // truncated file under its real name looks like a good one.
 pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<(), String> {
-    struct LazyFile<'a> { path: &'a str, file: Option<File>, failed: Option<String> }
+    struct LazyFile<'a> { path: &'a str, file: Option<File>, partial: Option<(PathBuf, PathBuf)>, created: Option<PathBuf>, failed: Option<String> }
     impl LazyFile<'_> {
         fn open(&mut self) -> io::Result<&mut File> {
             if self.file.is_none() {
-                self.file = Some(File::create(self.path).inspect_err(|e| {
+                self.file = Some(self.create().inspect_err(|e| {
                     self.failed = Some(format!("Cannot create output: {e}"));
                 })?);
             }
             Ok(self.file.as_mut().unwrap())
+        }
+        // A file already there is replaced only once its successor is whole, so
+        // a read that fails partway leaves it as it was.
+        fn create(&mut self) -> io::Result<File> {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = Path::new(self.path);
+            if !path.is_file() {
+                let file = File::create(path)?;
+                // What was made, not the link that led to it, is what a failure removes.
+                self.created = if path.is_symlink() { fs::canonicalize(path).ok() } else { Some(path.into()) };
+                return Ok(file);
+            }
+            // A link stays, and the file it leads to is the one replaced.
+            let path = fs::canonicalize(path)?;
+            // Read-only and locked files are still refused.
+            fs::OpenOptions::new().write(true).open(&path)?;
+            let partial = path.with_file_name(format!(".dx-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // The file being replaced may be private; its permissions follow below.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let file = options.open(&partial)?;
+            self.created = Some(partial.clone());
+            self.partial = Some((partial, path));
+            Ok(file)
         }
     }
     impl Write for LazyFile<'_> {
@@ -37,12 +63,21 @@ pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Res
         }
         fn flush(&mut self) -> io::Result<()> { self.open()?.flush() }
     }
-    let mut out = LazyFile { path, file: None, failed: None };
+    let mut out = LazyFile { path, file: None, partial: None, created: None, failed: None };
     if let Err(error) = copy(&mut out) {
-        if out.file.take().is_some() && Path::new(path).is_file() { let _ = fs::remove_file(path); }
+        drop(out.file.take());
+        if let Some(created) = out.created.filter(|p| p.is_file()) { let _ = fs::remove_file(created); }
         return Err(out.failed.unwrap_or(error));
     }
     out.open().map_err(|e| format!("Cannot create output: {e}"))?;
+    drop(out.file.take());
+    if let Some((partial, path)) = &out.partial {
+        if let Ok(old) = fs::metadata(path) { let _ = fs::set_permissions(partial, old.permissions()); }
+        fs::rename(partial, path).map_err(|e| {
+            let _ = fs::remove_file(partial);
+            format!("Cannot replace the existing file: {e}")
+        })?;
+    }
     Ok(())
 }
 
@@ -409,6 +444,36 @@ pub(super) fn hash_file_for_automation(image: String, path: String, filesystem: 
     hash_file_with_limit(image, path, filesystem, 0, Arc::new(AtomicBool::new(false)), &mut |_| {}, byte_limit)
 }
 
+/// Up to `length` decoded bytes of a file from `offset`, whether more follow,
+/// and the file's listed size. Stops decoding once it has them.
+#[cfg(feature = "automation")]
+pub(super) fn read_file_range(image: String, path: String, filesystem: Option<String>, offset: u64, length: usize) -> Result<(Vec<u8>, bool, u64), String> {
+    struct Range { skip: u64, length: usize, bytes: Vec<u8>, more: bool }
+    impl Write for Range {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let skipped = self.skip.min(data.len() as u64) as usize;
+            self.skip -= skipped as u64;
+            let rest = &data[skipped..];
+            let take = rest.len().min(self.length - self.bytes.len());
+            self.bytes.extend_from_slice(&rest[..take]);
+            if take < rest.len() {
+                self.more = true;
+                return Err(io::Error::other("Range complete."));
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let (parent, leaf) = path.rsplit_once('/').unwrap_or(("/", &path));
+    let list = list_disc_contents(image.clone(), if parent.is_empty() { "/".into() } else { parent.into() }, filesystem.clone(), true)?;
+    let entry = list.iter().find(|e| e.name == leaf).ok_or("File not found")?;
+    if entry.is_dir { return Err("This is a directory. List it instead.".into()); }
+    let mut range = Range { skip: offset, length, bytes: Vec::new(), more: false };
+    let read = dispatch_single_file(image, path, filesystem, &mut Output::Stream(&mut range));
+    if !range.more { read?; }
+    Ok((range.bytes, range.more, entry.size_bytes))
+}
+
 fn hash_file_with_limit(image: String, path: String, filesystem: Option<String>, mode: u8, cancel: Arc<AtomicBool>, progress: &mut dyn FnMut(u64), byte_limit: u64) -> Result<HashResult, String> {
     if cancel.load(Ordering::Relaxed) { return Err("Hash calculation cancelled.".into()); }
     if mode > XA_RAW { return Err("Invalid XA extraction mode.".into()); }
@@ -656,6 +721,14 @@ mod tests {
         assert_eq!(result.sha256,hash(b"123456789").sha256);
         let path = temp.file("out"); fs::write(&path,b"keep").unwrap();
         assert!(write_to_path(&path, |_|Err("lookup failed".into())).is_err()); assert_eq!(fs::read(&path).unwrap(),b"keep");
+        // Some data arrives before the read fails.
+        assert!(write_to_path(&path, |out| { out.write_all(b"half").unwrap(); Err("bad sector".into()) }).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        write_to_path(&path, |out| out.write_all(b"new").map_err(|e| e.to_string())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let name = Path::new(&path).file_name().unwrap().to_owned();
+        assert!(!fs::read_dir(Path::new(&path).parent().unwrap()).unwrap().flatten()
+            .any(|e| e.file_name() != name && e.file_name().to_string_lossy().starts_with(&format!(".dx-{}-", std::process::id()))));
         write_to_path(&path, |_|Ok(())).unwrap(); assert_eq!(fs::metadata(&path).unwrap().len(),0);
     }
 }

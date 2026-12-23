@@ -5,7 +5,7 @@ const { test } = require('node:test');
 const root = require('node:path').resolve(__dirname, '..');
 const ts = require(root + '/node_modules/typescript');
 const source = ts.createSourceFile('App.tsx', fs.readFileSync(root + '/src/App.tsx', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const wanted = new Set(['hostName', 'addReport', 'finishExtraction', 'abortExtraction', 'runExtraction', 'runSelected', 'entryTarget', 'saveEntry', 'dumpContents']);
+const wanted = new Set(['hostName', 'addReport', 'finishExtraction', 'abortExtraction', 'runExtraction', 'runSelected', 'entryTarget', 'saveEntry', 'dumpContents', 'viewTrack', 'trackFilesystems']);
 const parts = [];
 (function visit(node) {
   if (ts.isFunctionDeclaration(node) && wanted.has(node.name?.text)) parts.push(node.getText(source));
@@ -14,13 +14,17 @@ const parts = [];
 assert.equal(parts.length, wanted.size);
 const js = ts.transpileModule(parts.join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
 
+const names = { exports: {} };
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(root + '/src/entryName.ts', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, names);
+const { shownName } = names.exports;
+
 // The real component functions, with only IPC, dialogs and setters stubbed.
 function harness(reply, overrides = {}) {
   const calls = [], state = {};
   const c = {
     imagePath: '/image.iso', defaultDownloadPath: '/out', imageName: 'image.iso', currentPath: '/', sidebarPath: '', activeFilesystem: 'ISO 9660',
     discFilesystems: [], cueTracks: [], tree: [], volumeLabel: null, physicalDiscActive: false, audioCd: {},
-    audioFormat: 'wav', gapMode: 'previous', extractCancelRef: { current: false }, forkModeRef: { current: 'off' }, tr: s => s,
+    audioFormat: 'wav', gapMode: 'previous', extractCancelRef: { current: false }, forkModeRef: { current: 'off' }, tr: s => s, shownName,
     open: async () => '/out', countXaIn: async () => 0, withXaChoice: (_, run) => { c.done = run(0); },
     distinctFilesystems: () => [{ name: 'ISO 9660', pass: 'ISO 9660' }], ripAudioTracks: async (_, dir) => { state.audioDir = dir; return true; },
     window: { setTimeout: () => { } }, invoke: async (cmd, args) => { calls.push({ cmd, args }); return reply(cmd, args); }, ...overrides };
@@ -33,6 +37,36 @@ function harness(reply, overrides = {}) {
 }
 const failed = (...paths) => ({ failed: paths.map(path => ({ path, error: 'Read error' })), failed_count: paths.length });
 const plain = value => JSON.parse(JSON.stringify(value));
+
+test('a name made of control characters is visible, and saved under a safe name', async () => {
+  assert.equal(shownName('\n'), '<LF>');
+  assert.equal(shownName('/Folder/Icon\r'), '/Folder/Icon<CR>');
+  assert.equal(shownName('\x7f'), '<DEL>');
+  assert.equal(shownName('Größe 日本.TXT'), 'Größe 日本.TXT');
+
+  let offered;
+  const h = harness(() => null, { defaultDownloadPath: '', skipEmptyFileNotice: true, save: async o => { offered = o.defaultPath; return '/out/_'; } });
+  await h.c.saveEntry({ name: '\n', is_dir: false, size_bytes: 5 });
+  assert.equal(offered, '_');
+  assert.equal(h.calls.find(c => c.cmd === 'save_file').args.filePath, '/\n');
+});
+
+test("a data track's button takes only that track's volume", async () => {
+  // The label shown is the browsed volume's, which need not be this track's.
+  const label = (cmd, args) => cmd === 'disc_volume_label' ? (args.filesystem === 'ISO 9660' ? 'NEW' : 'OLD') : null;
+  const setup = () => harness(label, { volumeLabel: 'SHOWN', cueTracks: [{ number: 1, is_data: false }],
+    discFilesystems: ['ISO 9660', 'Path Table', 'ISO 9660 (Track 2)'],
+    distinctFilesystems: list => list.filter(f => f !== 'Path Table').map(f => ({ name: f, pass: f })) });
+  const taken = async opts => { const h = setup(); await h.c.dumpContents(opts); await h.c.done;
+    assert.equal(h.state.audioDir === undefined, opts !== undefined);
+    return plain(h.calls.filter(c => c.cmd === 'save_directory').map(c => [c.args.filesystem, c.args.destPath])); };
+  assert.deepEqual(await taken({ track: 2 }), [['ISO 9660 (Track 2)', '/out/OLD/ISO 9660 (Track 2)']]);
+  assert.deepEqual(await taken({ track: 3 }), [['ISO 9660', '/out/NEW/ISO 9660']]);
+  assert.deepEqual(await taken(), [['ISO 9660', '/out/SHOWN/ISO 9660'], ['ISO 9660 (Track 2)', '/out/SHOWN/ISO 9660 (Track 2)']]);
+  const h = harness(label, { discFilesystems: ['ISO 9660'] });
+  await h.c.dumpContents({ track: 1 }); await h.c.done;
+  assert.equal(h.calls.find(c => c.cmd === 'save_directory').args.destPath, '/out/NEW');
+});
 
 test('disc labels become one safe folder name', async () => {
   const { hostName } = harness(() => null).c;

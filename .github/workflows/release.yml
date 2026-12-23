@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version tag (e.g. v0.1.0-beta)'
+        description: 'Version tag (e.g. v2.2.7)'
         required: true
 
   workflow_call:

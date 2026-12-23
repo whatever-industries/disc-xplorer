@@ -21,6 +21,7 @@ function harness(kind = 'hashes') {
     if (name === 'react') return react;
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx };
     if (name === './i18n') return { tr: (text, ...args) => text.replace(/\{(\d+)\}/g, (_,n) => args[n]), localizeMessage: String };
+    if (name === './entryName') return { shownName: s => s };
     if (name === '@tauri-apps/api/core') return { Channel: class { constructor() { channel = this; } }, invoke(name,args) {
       calls.push({ name, args }); return ['sector_location','calculate_file_hashes'].includes(name) ? promise : Promise.resolve();
     } };
