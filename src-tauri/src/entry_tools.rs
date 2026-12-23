@@ -55,7 +55,10 @@ pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Res
     let mut out = LazyFile { path, file: None, partial: None, failed: None };
     if let Err(error) = copy(&mut out) {
         let written = out.partial.as_ref().map_or(Path::new(path), |(partial, _)| partial);
-        if out.file.take().is_some() && written.is_file() { let _ = fs::remove_file(written); }
+        if out.file.take().is_some() && written.is_file() {
+            // Through a link, so that what was written goes and the link stays.
+            let _ = fs::canonicalize(written).and_then(fs::remove_file);
+        }
         return Err(out.failed.unwrap_or(error));
     }
     out.open().map_err(|e| format!("Cannot create output: {e}"))?;

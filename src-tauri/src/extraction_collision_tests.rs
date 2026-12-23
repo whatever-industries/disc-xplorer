@@ -167,9 +167,17 @@ fn an_existing_file_is_safe_behind_a_link_and_in_a_locked_folder() {
     assert_eq!(fs::read(&file).unwrap(), b"new");
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
 
+    // A link to a file that is not there yet.
+    let (missing, dangling) = (folder.join("missing.txt"), scratch.0.join("dangling.txt"));
+    symlink(&missing, &dangling).unwrap();
+    assert!(entry_tools::write_to_path(dangling.to_str().unwrap(), half).is_err());
+    assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
+    assert!(!missing.exists());
+
     // The file could be written, but there is nowhere to prepare its successor.
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
-    let refused = entry_tools::write_to_path(file.to_str().unwrap(), half);
+    // Nothing in the copy itself fails, so only preparing it can.
+    let refused = entry_tools::write_to_path(file.to_str().unwrap(), |out| out.write_all(b"newer").map_err(|e| e.to_string()));
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(refused.is_err());
     assert_eq!(fs::read(&file).unwrap(), b"new");
