@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 // get created after a successful copy. A copy that fails partway is removed: a
 // truncated file under its real name looks like a good one.
 pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<(), String> {
-    struct LazyFile<'a> { path: &'a str, file: Option<File>, partial: Option<(PathBuf, PathBuf)>, failed: Option<String> }
+    struct LazyFile<'a> { path: &'a str, file: Option<File>, partial: Option<(PathBuf, PathBuf)>, created: Option<PathBuf>, failed: Option<String> }
     impl LazyFile<'_> {
         fn open(&mut self) -> io::Result<&mut File> {
             if self.file.is_none() {
@@ -28,13 +28,24 @@ pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Res
         fn create(&mut self) -> io::Result<File> {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = Path::new(self.path);
-            if !path.is_file() { return File::create(path); }
+            if !path.is_file() {
+                let file = File::create(path)?;
+                // What was made, not the link that led to it, is what a failure removes.
+                self.created = if path.is_symlink() { fs::canonicalize(path).ok() } else { Some(path.into()) };
+                return Ok(file);
+            }
             // A link stays, and the file it leads to is the one replaced.
             let path = fs::canonicalize(path)?;
             // Read-only and locked files are still refused.
             fs::OpenOptions::new().write(true).open(&path)?;
             let partial = path.with_file_name(format!(".dx-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            let file = fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // The file being replaced may be private; its permissions follow below.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let file = options.open(&partial)?;
+            self.created = Some(partial.clone());
             self.partial = Some((partial, path));
             Ok(file)
         }
@@ -52,13 +63,10 @@ pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Res
         }
         fn flush(&mut self) -> io::Result<()> { self.open()?.flush() }
     }
-    let mut out = LazyFile { path, file: None, partial: None, failed: None };
+    let mut out = LazyFile { path, file: None, partial: None, created: None, failed: None };
     if let Err(error) = copy(&mut out) {
-        let written = out.partial.as_ref().map_or(Path::new(path), |(partial, _)| partial);
-        if out.file.take().is_some() && written.is_file() {
-            // Through a link, so that what was written goes and the link stays.
-            let _ = fs::canonicalize(written).and_then(fs::remove_file);
-        }
+        drop(out.file.take());
+        if let Some(created) = out.created.filter(|p| p.is_file()) { let _ = fs::remove_file(created); }
         return Err(out.failed.unwrap_or(error));
     }
     out.open().map_err(|e| format!("Cannot create output: {e}"))?;

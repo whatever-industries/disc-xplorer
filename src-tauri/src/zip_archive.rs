@@ -335,6 +335,11 @@ impl ZipArchive {
         self.file
             .seek(SeekFrom::Start(data_at))
             .map_err(|e| format!("ZIP seek: {e}"))?;
+        // A decoder can finish happily before noticing that its data is cut short.
+        let len = self.file.metadata().map_err(|e| format!("ZIP: {e}"))?.len();
+        if data_at.saturating_add(compressed_size) > len {
+            return Err("ZIP read: the archive ends before this entry does".into());
+        }
         if method == METHOD_STORE {
             return crate::listing::copy_exact(&mut self.file, compressed_size, out)
                 .map_err(|e| format!("ZIP read: {e}"));

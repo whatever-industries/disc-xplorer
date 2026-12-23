@@ -146,6 +146,14 @@ fn a_damaged_archive_leaves_an_existing_file_alone() {
     let zip = scratch.0.join("small.zip");
     fs::write(&zip, bytes).unwrap();
     kept(zip_archive::ZipArchive::open(&zip).unwrap().extract_file("/zstd.txt", dest_text));
+
+    // A complete Deflate stream whose entry claims to run past the archive.
+    let mut bytes = fs::read(fixtures.join("methods.zip")).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    assert_eq!(bytes[at + 10], 8);
+    bytes[at + 20..at + 24].copy_from_slice(&1_000_000u32.to_le_bytes());
+    fs::write(&zip, bytes).unwrap();
+    kept(zip_archive::ZipArchive::open(&zip).unwrap().extract_file("/deflate.txt", dest_text));
 }
 
 #[cfg(unix)]
@@ -156,6 +164,7 @@ fn an_existing_file_is_safe_behind_a_link_and_in_a_locked_folder() {
     let whole = |out: &mut dyn std::io::Write| out.write_all(b"new").map_err(|e| e.to_string());
     let scratch = Scratch::new();
     let folder = scratch.0.join("folder");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     fs::create_dir(&folder).unwrap();
     let (file, link) = (folder.join("file.txt"), scratch.0.join("link.txt"));
     fs::write(&file, b"keep me").unwrap();
@@ -166,6 +175,17 @@ fn an_existing_file_is_safe_behind_a_link_and_in_a_locked_folder() {
     entry_tools::write_to_path(link.to_str().unwrap(), whole).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"new");
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    // Nobody else can read the copy while it is made, and it ends up with the
+    // permissions of the file it replaces.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    entry_tools::write_to_path(file.to_str().unwrap(), |out| {
+        out.write_all(b"new").map_err(|e| e.to_string())?;
+        let partial = fs::read_dir(&folder).unwrap().flatten().find(|e| e.file_name().to_string_lossy().ends_with(".part")).unwrap();
+        assert_eq!(mode(&partial.path()), 0o600);
+        Ok(())
+    }).unwrap();
+    assert_eq!(mode(&file), 0o640);
 
     // A link to a file that is not there yet.
     let (missing, dangling) = (folder.join("missing.txt"), scratch.0.join("dangling.txt"));
