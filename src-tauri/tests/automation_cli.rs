@@ -509,6 +509,18 @@ fn mcp_discovers_read_only_tools_and_enforces_roots_and_cue_companions() {
             "outside_root"
         );
 
+        // The BIN is a link inside the root; its companion leads outside.
+        fs::create_dir(root.0.join("data")).unwrap();
+        fs::write(root.0.join("data/Real.bin"), vec![0; 2352]).unwrap();
+        std::os::unix::fs::symlink(root.0.join("data/Real.bin"), root.0.join("Track.bin")).unwrap();
+        std::os::unix::fs::symlink(&denied, root.0.join("Track.sub")).unwrap();
+        let cue = root.image(
+            "linked.cue",
+            b"FILE \"Track.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n",
+        );
+        let result = server.call(11, "tools/call", json!({ "name": "inspect_image", "arguments": { "image": cue } }));
+        assert_eq!(result["result"]["structuredContent"]["error"]["code"], "outside_root");
+
         std::os::unix::fs::symlink(&denied, allowed.with_extension("sbi")).unwrap();
         let result = server.call(
             7,

@@ -13,15 +13,30 @@ use std::time::{Duration, Instant};
 // get created after a successful copy. A copy that fails partway is removed: a
 // truncated file under its real name looks like a good one.
 pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<(), String> {
-    struct LazyFile<'a> { path: &'a str, file: Option<File>, failed: Option<String> }
+    struct LazyFile<'a> { path: &'a str, file: Option<File>, partial: Option<PathBuf>, failed: Option<String> }
     impl LazyFile<'_> {
         fn open(&mut self) -> io::Result<&mut File> {
             if self.file.is_none() {
-                self.file = Some(File::create(self.path).inspect_err(|e| {
+                self.file = Some(self.create().inspect_err(|e| {
                     self.failed = Some(format!("Cannot create output: {e}"));
                 })?);
             }
             Ok(self.file.as_mut().unwrap())
+        }
+        // A file already there is replaced only once its successor is whole, so
+        // a read that fails partway leaves it as it was.
+        fn create(&mut self) -> io::Result<File> {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = Path::new(self.path);
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) { return File::create(path); }
+            // Read-only and locked files are still refused.
+            fs::OpenOptions::new().write(true).open(path)?;
+            let partial = path.with_file_name(format!(".dx-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&partial) {
+                Ok(file) => { self.partial = Some(partial); Ok(file) }
+                // The folder takes no new files, but this one may still be written.
+                Err(_) => File::create(path),
+            }
         }
     }
     impl Write for LazyFile<'_> {
@@ -37,12 +52,21 @@ pub(crate) fn write_to_path(path: &str, copy: impl FnOnce(&mut dyn Write) -> Res
         }
         fn flush(&mut self) -> io::Result<()> { self.open()?.flush() }
     }
-    let mut out = LazyFile { path, file: None, failed: None };
+    let mut out = LazyFile { path, file: None, partial: None, failed: None };
     if let Err(error) = copy(&mut out) {
-        if out.file.take().is_some() && Path::new(path).is_file() { let _ = fs::remove_file(path); }
+        let written = out.partial.as_deref().unwrap_or(Path::new(path));
+        if out.file.take().is_some() && written.is_file() { let _ = fs::remove_file(written); }
         return Err(out.failed.unwrap_or(error));
     }
     out.open().map_err(|e| format!("Cannot create output: {e}"))?;
+    drop(out.file.take());
+    if let Some(partial) = &out.partial {
+        if let Ok(old) = fs::metadata(path) { let _ = fs::set_permissions(partial, old.permissions()); }
+        fs::rename(partial, path).map_err(|e| {
+            let _ = fs::remove_file(partial);
+            format!("Cannot replace the existing file: {e}")
+        })?;
+    }
     Ok(())
 }
 
@@ -686,6 +710,14 @@ mod tests {
         assert_eq!(result.sha256,hash(b"123456789").sha256);
         let path = temp.file("out"); fs::write(&path,b"keep").unwrap();
         assert!(write_to_path(&path, |_|Err("lookup failed".into())).is_err()); assert_eq!(fs::read(&path).unwrap(),b"keep");
+        // Some data arrives before the read fails.
+        assert!(write_to_path(&path, |out| { out.write_all(b"half").unwrap(); Err("bad sector".into()) }).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        write_to_path(&path, |out| out.write_all(b"new").map_err(|e| e.to_string())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let name = Path::new(&path).file_name().unwrap().to_owned();
+        assert!(!fs::read_dir(Path::new(&path).parent().unwrap()).unwrap().flatten()
+            .any(|e| e.file_name() != name && e.file_name().to_string_lossy().starts_with(&format!(".dx-{}-", std::process::id()))));
         write_to_path(&path, |_|Ok(())).unwrap(); assert_eq!(fs::metadata(&path).unwrap().len(),0);
     }
 }

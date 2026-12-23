@@ -114,6 +114,41 @@ fn every_archive_method_decodes_and_can_stop_after_the_start() {
 }
 
 #[test]
+fn a_damaged_archive_leaves_an_existing_file_alone() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extraction");
+    let scratch = Scratch::new();
+    let dest = scratch.0.join("out.txt");
+    let kept = |result: Result<(), String>| {
+        assert!(result.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"keep me");
+    };
+    fs::write(&dest, b"keep me").unwrap();
+    let dest_text = dest.to_str().unwrap();
+
+    // Enough of the entry survives for some of it to be decoded first.
+    let mut bytes = fs::read(fixtures.join("control.tar")).unwrap();
+    bytes.truncate(512 + 5);
+    let tar = scratch.0.join("cut.tar");
+    fs::write(&tar, bytes).unwrap();
+    kept(tar_archive::TarArchive::open(&tar).unwrap().extract_file("/first.txt", dest_text));
+
+    let mut bytes = fs::read(fixtures.join("blocks.cab")).unwrap();
+    bytes.truncate(bytes.len() - 20);
+    let cab = scratch.0.join("cut.cab");
+    fs::write(&cab, bytes).unwrap();
+    kept(cab_archive::CabArchive::open(&cab).unwrap().extract_file("/DIR/LINES.TXT", dest_text));
+
+    // A Zstandard entry that holds more than its listed size.
+    let mut bytes = fs::read(fixtures.join("methods.zip")).unwrap();
+    let at = bytes.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+    assert_eq!(bytes[at + 10], 93);
+    bytes[at + 24..at + 28].copy_from_slice(&1u32.to_le_bytes());
+    let zip = scratch.0.join("small.zip");
+    fs::write(&zip, bytes).unwrap();
+    kept(zip_archive::ZipArchive::open(&zip).unwrap().extract_file("/zstd.txt", dest_text));
+}
+
+#[test]
 fn a_zip_index_that_ends_early_is_reported() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extraction");
     let scratch = Scratch::new();

@@ -1,7 +1,7 @@
 //! Read-only operations shared by the headless CLI and its MCP adapter.
 use super::{
     cdtext, disc_date_report, disc_info, entry_tools, ext_of, extract_quoted, find_diff_flat,
-    flat_info, get_disc_filesystems, list_disc_contents, listing, read_sector_impl, resolve_cue_file, subchannel, DiscEntry,
+    flat_info, CueCacheScope, get_disc_filesystems, list_disc_contents, listing, read_sector_impl, resolve_cue_file, subchannel, DiscEntry,
 };
 use clap::Args;
 use rmcp::schemars::{self, JsonSchema};
@@ -185,8 +185,9 @@ impl Inspection {
         Ok(())
     }
 
-    /// The BIN files a CUE opens, or why it cannot be inspected.
-    fn check_cue(&self, cue: &Path) -> Result<BTreeSet<PathBuf>> {
+    /// The BIN files a CUE opens, each as the CUE reaches it and as it resolves,
+    /// or why the CUE cannot be inspected.
+    fn check_cue(&self, cue: &Path) -> Result<BTreeMap<PathBuf, PathBuf>> {
         let invalid = || {
             ApiError::new(
                 "unsupported_layout",
@@ -205,8 +206,7 @@ impl Inspection {
         let text = cdtext::read_cue(cue)
             .map_err(|e| ApiError::new("file_unavailable", e.to_string()))?;
         let parent = cue.parent().ok_or_else(invalid)?;
-        let mut bins = BTreeSet::new();
-        let mut resolved = BTreeSet::new();
+        let mut bins = BTreeMap::new();
         for line in text.lines() {
             let line = line.trim_start();
             let Some(directive) = line.split_whitespace().next() else {
@@ -228,15 +228,15 @@ impl Inspection {
             }
             if bin {
                 let bin = resolve_cue_file(parent, name);
-                if !bins.contains(&bin) {
+                if !bins.contains_key(&bin) {
                     if bins.len() >= 99 {
                         return Err(ApiError::new(
                             "limit_exceeded",
                             "A CUE may reference up to 99 BIN files.",
                         ));
                     }
-                    resolved.insert(self.checked_file(&bin)?);
-                    bins.insert(bin);
+                    let resolved = self.checked_file(&bin)?;
+                    bins.insert(bin, resolved);
                 }
             } else {
                 let cdtext = parent.join(path);
@@ -262,7 +262,7 @@ impl Inspection {
         if bins.is_empty() {
             return Err(invalid());
         }
-        Ok(resolved)
+        Ok(bins)
     }
 
     fn image(&self, path: &Path) -> Result<String> {
@@ -282,8 +282,10 @@ impl Inspection {
         }
         self.check_sidecars(&path)?;
         if ext == "cue" {
-            for bin in self.check_cue(&path)? {
-                self.check_sidecars(&bin)?;
+            // Readers look for companions beside the name in the CUE, which may
+            // be a link to a file kept elsewhere.
+            for bin in self.check_cue(&path)?.keys() {
+                self.check_sidecars(bin)?;
             }
         }
         Ok(text.into())
@@ -324,6 +326,7 @@ impl Inspection {
             None => self.roots.iter().map(|root| root.resolved.clone()).collect(),
         };
         let recursive = args.recursive.unwrap_or(true);
+        let _cue_cache = CueCacheScope::new();
         let (mut scanned, mut unreadable, mut limited) = (0, 0, false);
         // Keyed by path, so overlapping roots do not repeat an image.
         let mut images = BTreeMap::new();
@@ -364,7 +367,7 @@ impl Inspection {
                 .iter()
                 .filter(|path| has_tracks && ext_of(path) == "cue")
                 .filter_map(|cue| self.check_cue(cue).ok())
-                .flatten()
+                .flat_map(BTreeMap::into_values)
                 .collect();
             for path in found {
                 if tracks.contains(&path) {

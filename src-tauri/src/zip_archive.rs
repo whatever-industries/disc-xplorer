@@ -99,6 +99,26 @@ fn normalise(name: &str) -> Option<String> {
     (!parts.is_empty()).then(|| format!("/{}", parts.join("/")))
 }
 
+/// Refuses more than an entry says it holds, before it fills the disk.
+struct AtMost<'a> {
+    left: u64,
+    out: &'a mut dyn std::io::Write,
+}
+
+impl std::io::Write for AtMost<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() as u64 > self.left {
+            return Err(std::io::Error::other("the entry holds more than its listed size"));
+        }
+        let n = self.out.write(data)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 impl ZipArchive {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("Cannot open ZIP: {e}"))?;
@@ -327,7 +347,7 @@ impl ZipArchive {
             METHOD_BZIP2 => std::io::copy(&mut bzip2_rs::DecoderReader::new(raw), out)
                 .map(|_| ())
                 .map_err(|e| format!("ZIP: bzip2 failed: {e}")),
-            METHOD_ZSTD => zstd::stream::copy_decode(raw, out)
+            METHOD_ZSTD => zstd::stream::copy_decode(raw, AtMost { left: size, out })
                 .map_err(|e| format!("ZIP: zstd failed: {e}")),
             METHOD_LZMA => {
                 // ZIP's LZMA entries carry a 4-byte version/properties-size prefix
