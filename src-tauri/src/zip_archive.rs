@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::DiscEntry;
@@ -58,7 +58,11 @@ pub struct ZipArchive {
     file: File,
     files: BTreeMap<String, Entry>,
     dirs: BTreeSet<String>,
+    /// The index ended before the number of entries it declares.
+    incomplete: bool,
 }
+
+const INCOMPLETE: &str = "The archive's index is damaged, so some entries are missing.";
 
 fn le16(d: &[u8], p: usize) -> u16 {
     u16::from_le_bytes(d[p..p + 2].try_into().unwrap())
@@ -148,8 +152,10 @@ impl ZipArchive {
         let mut files = BTreeMap::new();
         let mut dirs = BTreeSet::new();
         let mut p = 0usize;
+        let mut incomplete = false;
         for _ in 0..count {
             if p + 46 > cd.len() || le32(&cd, p) != CENTRAL_SIG {
+                incomplete = true;
                 break;
             }
             let method = le16(&cd, p + 0x0A);
@@ -164,6 +170,7 @@ impl ZipArchive {
 
             let name_at = p + 46;
             if name_at + name_len + extra_len + comment_len > cd.len() {
+                incomplete = true;
                 break;
             }
             let raw_name = String::from_utf8_lossy(&cd[name_at..name_at + name_len]).into_owned();
@@ -229,10 +236,11 @@ impl ZipArchive {
         if files.is_empty() && dirs.is_empty() {
             return Err("ZIP: the central directory holds no usable entries".into());
         }
-        Ok(ZipArchive { file, files, dirs })
+        Ok(ZipArchive { file, files, dirs, incomplete })
     }
 
     pub fn list_directory(&self, dir_path: &str) -> Result<Vec<DiscEntry>, String> {
+        if self.incomplete { crate::listing::damaged(INCOMPLETE); }
         let base = normalise(dir_path).unwrap_or_else(|| "/".to_string());
         let base = if base == "/" { String::new() } else { base };
         let prefix = format!("{base}/");
@@ -279,10 +287,11 @@ impl ZipArchive {
         Ok(out)
     }
 
-    /// Read one entry's bytes. The local header is re-read because its name and
+    /// Decode one entry into `out` as it goes, so a caller that wants only the
+    /// start of a large entry can stop there. The local header is re-read because its name and
     /// extra lengths can differ from the central directory's, and the data
     /// starts immediately after them.
-    fn read_entry(&mut self, e_path: &str) -> Result<Vec<u8>, String> {
+    fn copy_entry(&mut self, e_path: &str, out: &mut dyn std::io::Write) -> Result<(), String> {
         let (offset, compressed_size, size, method) = {
             let e = self
                 .files
@@ -306,43 +315,30 @@ impl ZipArchive {
         self.file
             .seek(SeekFrom::Start(data_at))
             .map_err(|e| format!("ZIP seek: {e}"))?;
-        let raw = crate::listing::read_vec(&mut self.file, compressed_size)
-            .map_err(|e| format!("ZIP read: {e}"))?;
-
-        // A damaged size must not reserve more than this data could expand to.
-        let want = size.min((raw.len() as u64).saturating_mul(1100).max(1 << 20)) as usize;
+        if method == METHOD_STORE {
+            return crate::listing::copy_exact(&mut self.file, compressed_size, out)
+                .map_err(|e| format!("ZIP read: {e}"));
+        }
+        let mut raw = BufReader::new((&mut self.file).take(compressed_size));
         match method {
-            METHOD_STORE => Ok(raw),
-            METHOD_DEFLATE => {
-                let mut out = Vec::with_capacity(want);
-                flate2::read::DeflateDecoder::new(&raw[..])
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("ZIP: deflate failed: {e}"))?;
-                Ok(out)
-            }
-            METHOD_BZIP2 => {
-                let mut out = Vec::with_capacity(want);
-                bzip2_rs::DecoderReader::new(&raw[..])
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("ZIP: bzip2 failed: {e}"))?;
-                Ok(out)
-            }
-            METHOD_ZSTD => zstd::bulk::decompress(&raw, want.max(1))
+            METHOD_DEFLATE => std::io::copy(&mut flate2::bufread::DeflateDecoder::new(raw), out)
+                .map(|_| ())
+                .map_err(|e| format!("ZIP: deflate failed: {e}")),
+            METHOD_BZIP2 => std::io::copy(&mut bzip2_rs::DecoderReader::new(raw), out)
+                .map(|_| ())
+                .map_err(|e| format!("ZIP: bzip2 failed: {e}")),
+            METHOD_ZSTD => zstd::stream::copy_decode(raw, out)
                 .map_err(|e| format!("ZIP: zstd failed: {e}")),
             METHOD_LZMA => {
                 // ZIP's LZMA entries carry a 4-byte version/properties-size prefix
                 // ahead of the usual 5 property bytes, and no size field.
-                if raw.len() < 9 {
-                    return Err("ZIP: LZMA entry is too short".into());
-                }
-                let mut stream = Vec::with_capacity(13 + raw.len());
-                stream.extend_from_slice(&raw[4..9]);
-                stream.extend_from_slice(&(size).to_le_bytes());
-                stream.extend_from_slice(&raw[9..]);
-                let mut out = Vec::with_capacity(want);
-                lzma_rs::lzma_decompress(&mut &stream[..], &mut out)
-                    .map_err(|e| format!("ZIP: LZMA failed: {e}"))?;
-                Ok(out)
+                let mut head = [0u8; 9];
+                raw.read_exact(&mut head).map_err(|_| "ZIP: LZMA entry is too short")?;
+                let mut header = [0u8; 13];
+                header[..5].copy_from_slice(&head[4..]);
+                header[5..].copy_from_slice(&size.to_le_bytes());
+                lzma_rs::lzma_decompress(&mut (&header[..]).chain(raw), &mut &mut *out)
+                    .map_err(|e| format!("ZIP: LZMA failed: {e}"))
             }
             other => Err(format!("ZIP: unsupported compression method {other}")),
         }
@@ -354,10 +350,7 @@ impl ZipArchive {
 
     pub(crate) fn copy_file_to(&mut self, file_path: &str, out: &mut dyn std::io::Write) -> Result<(), String> {
         let key = normalise(file_path).ok_or_else(|| format!("Bad path: {file_path}"))?;
-        let bytes = self.read_entry(&key)?;
-        out
-            .write_all(&bytes)
-            .map_err(|e| format!("Write error: {e}"))
+        self.copy_entry(&key, out)
     }
 
     pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str, job: &mut crate::ExtractJob) -> Result<(), String> {
@@ -388,13 +381,9 @@ impl ZipArchive {
             if let Some(parent) = Path::new(&out).parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory: {e}"))?;
             }
-            job.file(&key, || {
-                let bytes = self.read_entry(&key)?;
-                crate::entry_tools::write_to_path(&out, |w| {
-                    w.write_all(&bytes).map_err(|e| format!("Write error: {e}"))
-                })
-            })?;
+            job.file(&key, || crate::entry_tools::write_to_path(&out, |w| self.copy_entry(&key, w)))?;
         }
+        if self.incomplete { job.fail(dir_path, INCOMPLETE.into()); }
         Ok(())
     }
 }

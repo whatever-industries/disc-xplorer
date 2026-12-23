@@ -189,6 +189,16 @@ impl TarArchive {
         }
     }
 
+    /// As `read_at`, straight into `out` rather than through memory.
+    fn copy_at(&mut self, offset: u64, size: u64, out: &mut dyn std::io::Write) -> Result<(), String> {
+        if let Source::OnDisk(f) = &mut self.source {
+            f.seek(SeekFrom::Start(offset)).map_err(|e| format!("TAR seek: {e}"))?;
+            return crate::listing::copy_exact(f, size, out).map_err(|e| format!("TAR read: {e}"));
+        }
+        let bytes = self.read_at(offset, size as usize)?;
+        out.write_all(&bytes).map_err(|e| format!("Write error: {e}"))
+    }
+
     fn index(&mut self) -> Result<(), String> {
         let total = self.total_len();
         let mut pos = 0u64;
@@ -335,10 +345,7 @@ impl TarArchive {
             let e = self.files.get(&key).ok_or_else(|| format!("Not found: {file_path}"))?;
             (e.offset, e.size)
         };
-        let bytes = self.read_at(offset, size as usize)?;
-        out
-            .write_all(&bytes)
-            .map_err(|e| format!("Write error: {e}"))
+        self.copy_at(offset, size, out)
     }
 
     pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str, job: &mut crate::ExtractJob) -> Result<(), String> {
@@ -369,12 +376,7 @@ impl TarArchive {
             if let Some(parent) = Path::new(&out).parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create directory: {e}"))?;
             }
-            job.file(&key, || {
-                let bytes = self.read_at(offset, size as usize)?;
-                crate::entry_tools::write_to_path(&out, |w| {
-                    w.write_all(&bytes).map_err(|e| format!("Write error: {e}"))
-                })
-            })?;
+            job.file(&key, || crate::entry_tools::write_to_path(&out, |w| self.copy_at(offset, size, w)))?;
         }
         Ok(())
     }

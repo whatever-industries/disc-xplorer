@@ -52,15 +52,20 @@ test('a name made of control characters is visible, and saved under a safe name'
 });
 
 test("a data track's button takes only that track's volume", async () => {
-  const setup = () => harness(() => null, { volumeLabel: 'NEW', cueTracks: [{ number: 1, is_data: false }],
+  // The label shown is the browsed volume's, which need not be this track's.
+  const label = (cmd, args) => cmd === 'disc_volume_label' ? (args.filesystem === 'ISO 9660' ? 'NEW' : 'OLD') : null;
+  const setup = () => harness(label, { volumeLabel: 'SHOWN', cueTracks: [{ number: 1, is_data: false }],
     discFilesystems: ['ISO 9660', 'Path Table', 'ISO 9660 (Track 2)'],
     distinctFilesystems: list => list.filter(f => f !== 'Path Table').map(f => ({ name: f, pass: f })) });
   const taken = async opts => { const h = setup(); await h.c.dumpContents(opts); await h.c.done;
     assert.equal(h.state.audioDir === undefined, opts !== undefined);
     return plain(h.calls.filter(c => c.cmd === 'save_directory').map(c => [c.args.filesystem, c.args.destPath])); };
-  assert.deepEqual(await taken({ track: 2 }), [['ISO 9660 (Track 2)', '/out/NEW/ISO 9660 (Track 2)']]);
-  assert.deepEqual(await taken({ track: 3 }), [['ISO 9660', '/out/NEW']]);
-  assert.deepEqual(await taken(), [['ISO 9660', '/out/NEW/ISO 9660'], ['ISO 9660 (Track 2)', '/out/NEW/ISO 9660 (Track 2)']]);
+  assert.deepEqual(await taken({ track: 2 }), [['ISO 9660 (Track 2)', '/out/OLD/ISO 9660 (Track 2)']]);
+  assert.deepEqual(await taken({ track: 3 }), [['ISO 9660', '/out/NEW/ISO 9660']]);
+  assert.deepEqual(await taken(), [['ISO 9660', '/out/SHOWN/ISO 9660'], ['ISO 9660 (Track 2)', '/out/SHOWN/ISO 9660 (Track 2)']]);
+  const h = harness(label, { discFilesystems: ['ISO 9660'] });
+  await h.c.dumpContents({ track: 1 }); await h.c.done;
+  assert.equal(h.calls.find(c => c.cmd === 'save_directory').args.destPath, '/out/NEW');
 });
 
 test('disc labels become one safe folder name', async () => {

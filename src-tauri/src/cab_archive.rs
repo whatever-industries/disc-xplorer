@@ -218,12 +218,20 @@ impl CabArchive {
         Ok(CabArchive { file, folders, files, dirs, data_reserve, cache: None })
     }
 
-    /// Decompress a whole folder. Files are located by offset into this stream,
-    /// so there is no way to decode one file without the bytes before it.
+    /// A whole folder, kept so extracting every file decodes it once.
     fn folder_bytes(&mut self, index: u16) -> Result<&[u8], String> {
-        if self.cache.as_ref().is_some_and(|(i, _)| *i == index) {
-            return Ok(&self.cache.as_ref().unwrap().1);
+        if !self.cache.as_ref().is_some_and(|(i, _)| *i == index) {
+            let mut out = Vec::new();
+            self.decode_folder(index, &mut |block| { out.extend_from_slice(block); Ok(true) })?;
+            self.cache = Some((index, out));
         }
+        Ok(&self.cache.as_ref().unwrap().1)
+    }
+
+    /// Decode a folder a block at a time until `each` returns false. Files are
+    /// located by offset into this stream, so there is no way to decode one
+    /// without the bytes before it.
+    fn decode_folder(&mut self, index: u16, each: &mut dyn FnMut(&[u8]) -> Result<bool, String>) -> Result<(), String> {
         let folder = self
             .folders
             .get(index as usize)
@@ -239,12 +247,13 @@ impl CabArchive {
             other => return Err(format!("CAB: unknown compression type {other}")),
         }
 
-        // Read every block header first, so the output buffer can be sized once —
-        // MSZIP back-references reach into earlier blocks and need one contiguous
-        // buffer.
+        // MSZIP back-references reach up to 32 KiB into earlier blocks, so that much
+        // is kept in front of the block being decoded. The spare byte shows up a
+        // block that holds more than its header says.
+        const HISTORY: usize = 32 * 1024;
+        let mut window = vec![0u8; HISTORY + u16::MAX as usize + 1];
+        let mut kept = 0usize;
         let mut at = start;
-        let mut plan = Vec::with_capacity(blocks as usize);
-        let mut total = 0usize;
         for _ in 0..blocks {
             let mut h = [0u8; 8];
             self.file.seek(SeekFrom::Start(at)).map_err(|e| format!("CAB seek: {e}"))?;
@@ -252,22 +261,14 @@ impl CabArchive {
             let comp = le16(&h, 4) as usize;
             let uncomp = le16(&h, 6) as usize;
             let data_at = at + 8 + self.data_reserve as u64;
-            plan.push((data_at, comp, uncomp));
-            total += uncomp;
             at = data_at + comp as u64;
-        }
 
-        let mut out = vec![0u8; total];
-        let mut written = 0usize;
-        for (data_at, comp, uncomp) in plan {
             let mut raw = vec![0u8; comp];
             self.file.seek(SeekFrom::Start(data_at)).map_err(|e| format!("CAB seek: {e}"))?;
             self.file.read_exact(&mut raw).map_err(|e| format!("CAB block: {e}"))?;
 
             if compression == COMPRESS_NONE {
-                let end = (written + raw.len()).min(out.len());
-                out[written..end].copy_from_slice(&raw[..end - written]);
-                written = end;
+                if !each(&raw)? { return Ok(()); }
                 continue;
             }
 
@@ -276,9 +277,10 @@ impl CabArchive {
             }
             let mut state = DecompressorOxide::new();
             // The non-wrapping flag is what lets this block's back-references read
-            // the previous blocks already sitting in `out`.
+            // the previous blocks' bytes ahead of it.
             let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-            let (status, _consumed, produced) = decompress(&mut state, &raw[2..], &mut out, written, flags);
+            let room = &mut window[..kept + uncomp + 1];
+            let (status, _consumed, produced) = decompress(&mut state, &raw[2..], room, kept, flags);
             if !matches!(status, TINFLStatus::Done | TINFLStatus::HasMoreOutput) {
                 return Err(format!("CAB: MSZIP block failed to inflate ({status:?})"));
             }
@@ -287,11 +289,12 @@ impl CabArchive {
                     "CAB: MSZIP block produced {produced} bytes, header said {uncomp}"
                 ));
             }
-            written += produced;
+            let end = kept + produced;
+            if !each(&window[kept..end])? { return Ok(()); }
+            kept = end.min(HISTORY);
+            window.copy_within(end - kept..end, 0);
         }
-
-        self.cache = Some((index, out));
-        Ok(&self.cache.as_ref().unwrap().1)
+        Ok(())
     }
 
     pub fn list_directory(&self, dir_path: &str) -> Result<Vec<DiscEntry>, String> {
@@ -339,13 +342,16 @@ impl CabArchive {
         Ok(out)
     }
 
-    fn read_file(&mut self, key: &str) -> Result<Vec<u8>, String> {
-        let (folder, offset, size) = self
-            .files
+    fn locate(&self, key: &str) -> Result<(u16, usize, usize), String> {
+        self.files
             .iter()
             .find(|f| f.path == key)
             .map(|f| (f.folder, f.folder_offset as usize, f.size as usize))
-            .ok_or_else(|| format!("Not found: {key}"))?;
+            .ok_or_else(|| format!("Not found: {key}"))
+    }
+
+    fn read_file(&mut self, key: &str) -> Result<Vec<u8>, String> {
+        let (folder, offset, size) = self.locate(key)?;
         let bytes = self.folder_bytes(folder)?;
         if offset + size > bytes.len() {
             return Err(format!(
@@ -362,10 +368,20 @@ impl CabArchive {
 
     pub(crate) fn copy_file_to(&mut self, file_path: &str, out: &mut dyn std::io::Write) -> Result<(), String> {
         let key = normalise(file_path).ok_or_else(|| format!("Bad path: {file_path}"))?;
-        let bytes = self.read_file(&key)?;
-        out
-            .write_all(&bytes)
-            .map_err(|e| format!("Write error: {e}"))
+        let (folder, mut skip, mut left) = self.locate(&key)?;
+        if left == 0 { return Ok(()); }
+        self.decode_folder(folder, &mut |block| {
+            let from = skip.min(block.len());
+            skip -= from;
+            let part = &block[from..block.len().min(from + left)];
+            out.write_all(part).map_err(|e| format!("Write error: {e}"))?;
+            left -= part.len();
+            Ok(left > 0)
+        })?;
+        if left > 0 {
+            return Err(format!("CAB: {key} runs past the end of its folder"));
+        }
+        Ok(())
     }
 
     pub fn extract_directory(&mut self, dir_path: &str, dest_path: &str, job: &mut crate::ExtractJob) -> Result<(), String> {

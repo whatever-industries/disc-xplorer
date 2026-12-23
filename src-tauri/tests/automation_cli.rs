@@ -311,6 +311,9 @@ fn files_are_found_by_name_and_read_a_page_at_a_time() {
     let padded = read("/SUB/PADDED.INI", &[]);
     assert_eq!((padded["content"].as_str(), padded["zero_padding_bytes"].as_u64()), (Some("KEY=1\r\n"), Some(9)));
     assert_eq!(read("/SUB/PADDED.INI", &["--offset", "7"])["encoding"], "hex");
+    // Hexadecimal is the bytes asked for, even if they end inside a character.
+    let raw = read("/SUB/README.TXT", &["--hex", "--length", "3"]);
+    assert_eq!((raw["content"].as_str(), raw["next_offset"].as_u64()), (Some("4772c3"), Some(3)));
     assert_eq!(read("/A.BIN", &["--hex"])["content"], "616161");
     assert_eq!(read("/A.BIN", &["--offset", "99"])["bytes_returned"], 0);
     for (file, more) in [("/SUB", &[][..]), ("/NOPE", &[]), ("/A.BIN", &["--length", "0"]), ("/A.BIN", &["--length", "65537"])] {
@@ -328,13 +331,19 @@ fn images_are_listed_once_per_disc_and_links_are_not_followed() {
     fs::create_dir(&inner).unwrap();
     fs::write(inner.join("Disc (Track 1).bin"), b"").unwrap();
     fs::write(inner.join("Disc.cue"), "FILE \"disc (track 1).BIN\" BINARY\n").unwrap();
+    // This cue is refused, so the track it names stays on the list.
+    let broken = fixture.0.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("Half (Track 1).bin"), b"").unwrap();
+    fs::write(broken.join("Half.cue"), "FILE \"Half (Track 1).bin\" BINARY\nFILE \"Half (Track 2).bin\" BINARY\n").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&fixture.0, inner.join("again")).unwrap();
     let names = |more: &[&str]| response(cli("list-images", &[&fixture.0], more), true)["result"]["images"]
         .as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-    assert_eq!(names(&[]), ["alone.bin", "Disc.cue"]);
+    assert_eq!(names(&[]), ["alone.bin", "Half (Track 1).bin", "Half.cue", "Disc.cue"]);
     assert_eq!(names(&["--recursive", "false"]), ["alone.bin"]);
-    assert_eq!(names(&["--name", "*.CUE"]), ["Disc.cue"]);
+    assert_eq!(names(&["--name", "*.CUE"]), ["Half.cue", "Disc.cue"]);
+    assert_eq!(names(&["--name", "disc*.bin"]), ["Disc (Track 1).bin"]);
     assert_eq!(response(cli("list-images", &[], &[]), false)["error"]["code"], "invalid_argument");
 }
 

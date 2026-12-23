@@ -3046,15 +3046,19 @@ function App() {
     if (!destPath) return;
     // Prefer the disc's own label so extracted files land in a folder named after
     // the disc rather than after whatever the image file happens to be called.
-    const volName = hostName(volumeLabel ?? "") || hostName((tree[0]?.name ?? imageName).replace(/\.[^/.]+$/, "")) || "disc";
+    // A track is named after its own volume, not the one last browsed.
+    const label = track !== undefined && targets[0]
+      ? await invoke<string>("disc_volume_label", { imagePath, filesystem: targets[0].pass }).catch(() => "")
+      : volumeLabel;
+    const volName = hostName(label ?? "") || hostName((tree[0]?.name ?? imageName).replace(/\.[^/.]+$/, "")) || "disc";
     const discDir = `${destPath}/${volName}`;
 
     // One filesystem keeps the flat layout; several would collide, so each gets
     // its own folder. Tracks stay clear of the disc's files, except on an audio
     // disc where there are none to collide with.
-    // An earlier session's volume does too: the disc's folder is named after,
-    // and may already hold, the volume the disc opens into.
-    const multi = targets.length > 1 || (track !== undefined && targets.some((t) => viewTrack(t.pass) !== null));
+    // A track of a disc with several volumes does too, matching where the whole
+    // disc would put it, so one never lands inside another.
+    const multi = targets.length > 1 || (track !== undefined && discFilesystems.some((fs) => viewTrack(fs) !== null));
     const audioDir = targets.length > 0 ? `${discDir}/Audio Tracks` : discDir;
 
     const run = async (xaMode: number) => {

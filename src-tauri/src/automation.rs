@@ -185,7 +185,8 @@ impl Inspection {
         Ok(())
     }
 
-    fn check_cue(&self, cue: &Path) -> Result<()> {
+    /// The BIN files a CUE opens, or why it cannot be inspected.
+    fn check_cue(&self, cue: &Path) -> Result<BTreeSet<PathBuf>> {
         let invalid = || {
             ApiError::new(
                 "unsupported_layout",
@@ -205,6 +206,7 @@ impl Inspection {
             .map_err(|e| ApiError::new("file_unavailable", e.to_string()))?;
         let parent = cue.parent().ok_or_else(invalid)?;
         let mut bins = BTreeSet::new();
+        let mut resolved = BTreeSet::new();
         for line in text.lines() {
             let line = line.trim_start();
             let Some(directive) = line.split_whitespace().next() else {
@@ -233,8 +235,7 @@ impl Inspection {
                             "A CUE may reference up to 99 BIN files.",
                         ));
                     }
-                    self.checked_file(&bin)?;
-                    self.check_sidecars(&bin)?;
+                    resolved.insert(self.checked_file(&bin)?);
                     bins.insert(bin);
                 }
             } else {
@@ -261,7 +262,7 @@ impl Inspection {
         if bins.is_empty() {
             return Err(invalid());
         }
-        Ok(())
+        Ok(resolved)
     }
 
     fn image(&self, path: &Path) -> Result<String> {
@@ -281,7 +282,9 @@ impl Inspection {
         }
         self.check_sidecars(&path)?;
         if ext == "cue" {
-            self.check_cue(&path)?;
+            for bin in self.check_cue(&path)? {
+                self.check_sidecars(&bin)?;
+            }
         }
         Ok(text.into())
     }
@@ -324,7 +327,7 @@ impl Inspection {
         let (mut scanned, mut unreadable, mut limited) = (0, 0, false);
         // Keyed by path, so overlapping roots do not repeat an image.
         let mut images = BTreeMap::new();
-        'folders: while let Some(folder) = stack.pop() {
+        while let Some(folder) = stack.pop().filter(|_| !limited) {
             let Ok(entries) = fs::read_dir(&folder) else {
                 unreadable += 1;
                 continue;
@@ -333,7 +336,7 @@ impl Inspection {
             for entry in entries {
                 if scanned >= MAX_SCAN {
                     limited = true;
-                    break 'folders;
+                    break;
                 }
                 scanned += 1;
                 let Ok(entry) = entry else {
@@ -353,14 +356,21 @@ impl Inspection {
                     found.push(path);
                 }
             }
-            let tracks = cue_tracks(&found);
+            found.retain(|path| args.name.as_deref().is_none_or(|p| matches_name(p, &file_name(path))));
+            // A disc is listed once, not once per track. A cue that is not
+            // listed, or cannot be opened, hides nothing.
+            let has_tracks = found.iter().any(|path| ext_of(path) == "bin");
+            let tracks: BTreeSet<_> = found
+                .iter()
+                .filter(|path| has_tracks && ext_of(path) == "cue")
+                .filter_map(|cue| self.check_cue(cue).ok())
+                .flatten()
+                .collect();
             for path in found {
-                let name = file_name(&path);
-                if tracks.contains(&name.to_lowercase())
-                    || !args.name.as_deref().is_none_or(|p| matches_name(p, &name))
-                {
+                if tracks.contains(&path) {
                     continue;
                 }
+                let name = file_name(&path);
                 let Some(text) = path.to_str().map(str::to_owned) else { continue };
                 let size = path.metadata().map(|m| m.len()).ok();
                 images.insert(
@@ -500,31 +510,32 @@ impl Inspection {
         if offset > MAX_READ_OFFSET {
             return Err(ApiError::input("The offset must be at most 1 GiB."));
         }
-        let (mut bytes, more, size) =
+        let (bytes, more, size) =
             entry_tools::read_file_range(image, file.clone(), filesystem, offset, length)
                 .map_err(|e| ApiError::new("read_failed", e))?;
-        // A character split by the end of this page belongs to the next one.
-        if let (true, Err(e)) = (more, std::str::from_utf8(&bytes)) {
-            if e.error_len().is_none() && e.valid_up_to() > 0 {
-                bytes.truncate(e.valid_up_to());
-            }
-        }
+        // A character split by the end of a page of text belongs to the next one.
+        let whole = match std::str::from_utf8(&bytes) {
+            Err(e) if more && e.error_len().is_none() && e.valid_up_to() > 0 => e.valid_up_to(),
+            _ => bytes.len(),
+        };
         let text = (!args.hex.unwrap_or(false))
-            .then(|| std::str::from_utf8(&bytes).ok())
+            .then(|| std::str::from_utf8(&bytes[..whole]).ok())
             .flatten()
             // Text on old discs is often padded out with zero bytes.
             .map(|text| text.trim_end_matches('\0'))
             .filter(|text| bytes.is_empty() || !text.is_empty())
             .filter(|text| !text.contains(|c: char| c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c' | '\x1a')));
-        let (encoding, content) = match text {
-            Some(text) => ("utf-8", text.to_owned()),
-            None => ("hex", hex(&bytes)),
+        let (encoding, content, returned) = match text {
+            Some(text) => ("utf-8", text.to_owned(), whole),
+            None => ("hex", hex(&bytes), bytes.len()),
         };
-        let padding = text.map_or(0, |text| bytes.len() - text.len());
+        let padding = text.map_or(0, |text| whole - text.len());
+        let next = offset + returned as u64;
+        let (next_offset, limited) = continuation(next, more);
         Ok(json!({ "file": file, "file_size": size, "offset": offset,
-            "bytes_returned": bytes.len(), "encoding": encoding, "content": content,
+            "bytes_returned": returned, "encoding": encoding, "content": content,
             "zero_padding_bytes": padding,
-            "next_offset": more.then_some(offset + bytes.len() as u64) }))
+            "next_offset": next_offset, "read_limit_reached": limited }))
     }
 
     pub fn list(&self, args: ListArgs) -> Result<Value> {
@@ -897,28 +908,11 @@ fn matches_name(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
-/// Lowercase names of the track files that cue sheets among `images` open, so
-/// a disc is listed once rather than once per track.
-fn cue_tracks(images: &[PathBuf]) -> BTreeSet<String> {
-    let mut tracks = BTreeSet::new();
-    if !images.iter().any(|path| ext_of(path) == "bin") {
-        return tracks;
-    }
-    for cue in images.iter().filter(|path| ext_of(path) == "cue") {
-        if !cue.metadata().is_ok_and(|m| m.len() <= 1024 * 1024) {
-            continue;
-        }
-        let Ok(text) = cdtext::read_cue(cue) else { continue };
-        for line in text.lines().map(str::trim_start) {
-            if line.get(..5).is_some_and(|word| word.eq_ignore_ascii_case("FILE ")) {
-                if let Some(name) = extract_quoted(line) {
-                    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-                    tracks.insert(name.to_lowercase());
-                }
-            }
-        }
-    }
-    tracks
+/// Where to read next, and whether more of the file lies past the last offset
+/// that can be asked for.
+fn continuation(next: u64, more: bool) -> (Option<u64>, bool) {
+    let limited = more && next > MAX_READ_OFFSET;
+    ((more && !limited).then_some(next), limited)
 }
 
 fn join(directory: &str, name: &str) -> String {
@@ -1132,4 +1126,17 @@ pub struct CompareArgs {
     /// Combined hash budget in bytes for this page, default 128 MiB.
     #[arg(long)]
     pub max_bytes: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_never_offers_an_offset_that_would_be_refused() {
+        assert_eq!(continuation(4096, true), (Some(4096), false));
+        assert_eq!(continuation(4096, false), (None, false));
+        assert_eq!(continuation(MAX_READ_OFFSET, true), (Some(MAX_READ_OFFSET), false));
+        assert_eq!(continuation(MAX_READ_OFFSET + 1, true), (None, true));
+    }
 }
