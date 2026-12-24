@@ -86,6 +86,17 @@ function updateLock(root, lockPath, oldLock, update) {
   }
 }
 
+// Everything on the default branch ships with the next automatic release, so
+// its notes also name the app changes made since the last one.
+export function appChanges(root, version) {
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  // Without its tag, this version is still being released by hand. Taking the
+  // next one now would publish that work without its notes.
+  if (!git("tag", "--list", `v${version}`)) throw new Error(`v${version} has not been tagged yet.`);
+  const subjects = git("log", "--no-merges", "--reverse", "--format=%s", `v${version}..HEAD`, "--", "src", "src-tauri/src", "index.html", "public");
+  return subjects ? subjects.split("\n") : [];
+}
+
 export function prepareUpdate(root, repository, api = github, update = updateEncoders) {
   const current = JSON.parse(fs.readFileSync(path.join(root, ".redumper/upstream.json"), "utf8"));
   const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
@@ -108,7 +119,7 @@ export function prepareUpdate(root, repository, api = github, update = updateEnc
   if (!manifest && !changed.length) return result;
 
   const next = nextPatch(version);
-  const notes = [];
+  const notes = appChanges(root, version);
   if (manifest) notes.push(`Updated the bundled redumper to [${manifest.tag}](https://github.com/superg/redumper/releases/tag/${manifest.tag}).`);
   const flac = changed.some(name => name.includes("flac"));
   const mp3 = changed.some(name => name.includes("lame"));
