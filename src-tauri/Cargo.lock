@@ -4871,7 +4871,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "2.2.7"
+version = "2.2.8"
 dependencies = [
  "aes",
  "base64 0.22.1",
