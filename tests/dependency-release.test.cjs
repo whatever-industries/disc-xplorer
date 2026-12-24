@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { test } = require('node:test');
 
 const script = import('../scripts/check-redumper.mjs');
@@ -42,13 +43,26 @@ async function checkout(t, automaticRelease = null) {
     'src-tauri/Cargo.lock': readLock(pinned),
   };
   for (const [name, contents] of Object.entries(files)) fs.writeFileSync(path.join(root, name), contents);
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+    '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], { cwd: root, stdio: 'pipe' });
+  const commit = (subject, file) => {
+    if (file) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), subject);
+    }
+    git('add', '.');
+    git('commit', '-q', '-m', subject);
+  };
+  git('init', '-q');
+  commit('Release Disc Xplorer v2.1.6');
+  git('tag', 'v2.1.6');
   const read = name => fs.readFileSync(path.join(root, name), 'utf8');
   const update = versions => () => fs.writeFileSync(path.join(root, 'src-tauri/Cargo.lock'), readLock({ ...pinned, ...versions }));
   const latest = tag => endpoint => {
     assert.equal(endpoint, 'repos/superg/redumper/releases/latest');
     return release(tag);
   };
-  return { root, read, update, latest, manifest };
+  return { root, read, update, latest, manifest, git, commit };
 }
 
 test('a compatible encoder update preserves the pinned redumper binaries', async t => {
@@ -78,6 +92,28 @@ test('a redumper update ships alone so an encoder cannot hold it back', async t 
   assert.equal(JSON.parse(read('.redumper/upstream.json')).tag, 'b774');
   assert.equal(read('src-tauri/Cargo.lock'), readLock({ ...pinned, 'tauri-app': '2.1.7' }));
   assert.match(read('RELEASE_NOTES.md'), /^Updated the bundled redumper/);
+});
+
+test('the notes name the app changes that ship with an update', async t => {
+  const { root, read, latest, commit } = await checkout(t);
+  const { prepareUpdate } = await script;
+  commit('Open cue sheets with accented titles', 'src-tauri/src/cue.rs');
+  commit('Tidy the test run', 'tests/run.cjs');
+  commit('Test damaged archives', 'src-tauri/src/extraction_integrity_tests.rs');
+  commit('Show nameless files', 'src/App.tsx');
+  commit('Read longer folders', 'src-tauri/crates/iso9660/src/lib.rs');
+  commit('Close the app before updating', 'src-tauri/installer-hooks.nsh');
+  prepareUpdate(root, repository, latest('b774'));
+  assert.match(read('RELEASE_NOTES.md'), /^- Open cue sheets with accented titles\n- Show nameless files\n- Read longer folders\n- Close the app before updating\n- Updated the bundled redumper to \[b774\]\S+\n\n---\n/);
+});
+
+test('an update waits for a version that is still being released by hand', async t => {
+  const { root, read, latest, git } = await checkout(t);
+  const { prepareUpdate } = await script;
+  git('tag', '-d', 'v2.1.6');
+  assert.throws(() => prepareUpdate(root, repository, latest('b774')), /v2\.1\.6 has not been tagged yet/);
+  assert.equal(JSON.parse(read('package.json')).version, '2.1.6');
+  assert.equal(JSON.parse(read('.redumper/upstream.json')).tag, 'b773');
 });
 
 test('FLAC and MP3 encoder updates share one app version and release', async t => {
