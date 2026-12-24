@@ -99,9 +99,12 @@ test('the notes name the app changes that ship with an update', async t => {
   const { prepareUpdate } = await script;
   commit('Open cue sheets with accented titles', 'src-tauri/src/cue.rs');
   commit('Tidy the test run', 'tests/run.cjs');
+  commit('Test damaged archives', 'src-tauri/src/extraction_integrity_tests.rs');
   commit('Show nameless files', 'src/App.tsx');
+  commit('Read longer folders', 'src-tauri/crates/iso9660/src/lib.rs');
+  commit('Close the app before updating', 'src-tauri/installer-hooks.nsh');
   prepareUpdate(root, repository, latest('b774'));
-  assert.match(read('RELEASE_NOTES.md'), /^- Open cue sheets with accented titles\n- Show nameless files\n- Updated the bundled redumper to \[b774\]\S+\n\n---\n/);
+  assert.match(read('RELEASE_NOTES.md'), /^- Open cue sheets with accented titles\n- Show nameless files\n- Read longer folders\n- Close the app before updating\n- Updated the bundled redumper to \[b774\]\S+\n\n---\n/);
 });
 
 test('an update waits for a version that is still being released by hand', async t => {

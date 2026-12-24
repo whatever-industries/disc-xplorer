@@ -86,6 +86,12 @@ function updateLock(root, lockPath, oldLock, update) {
   }
 }
 
+// The parts of the app a user could notice changing.
+const shipped = [
+  "src", "public", "index.html", "src-tauri/src", "src-tauri/crates/iso9660/src", "src-tauri/capabilities",
+  "src-tauri/installer", "src-tauri/installer-hooks.nsh", "src-tauri/icons", ":(exclude,glob)src-tauri/src/**/*_tests.rs",
+];
+
 // Everything on the default branch ships with the next automatic release, so
 // its notes also name the app changes made since the last one.
 export function appChanges(root, version) {
@@ -93,7 +99,7 @@ export function appChanges(root, version) {
   // Without its tag, this version is still being released by hand. Taking the
   // next one now would publish that work without its notes.
   if (!git("tag", "--list", `v${version}`)) throw new Error(`v${version} has not been tagged yet.`);
-  const subjects = git("log", "--no-merges", "--reverse", "--format=%s", `v${version}..HEAD`, "--", "src", "src-tauri/src", "index.html", "public");
+  const subjects = git("log", "--no-merges", "--reverse", "--format=%s", `v${version}..HEAD`, "--", ...shipped);
   return subjects ? subjects.split("\n") : [];
 }
 
