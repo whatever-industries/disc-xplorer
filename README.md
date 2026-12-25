@@ -11,7 +11,7 @@ A free, open-source disc image browser, extractor, and dumping tool for **Window
 
 [![Download](https://img.shields.io/badge/Download-4b70b9?style=for-the-badge)](https://github.com/whatever-industries/disc-xplorer/releases/latest)
 
-Windows (x64 / ARM), macOS (Apple Silicon), and Linux (x64 / ARM). [Version 2.2.0](https://github.com/whatever-industries/disc-xplorer/releases/tag/v2.2.0) is the last release for Intel Macs.
+Windows (x64 / ARM), macOS (Apple Silicon), and Linux (x64 / ARM).
 
 ![Disc Xplorer browsing a disc image](docs/screenshot.png)
 
