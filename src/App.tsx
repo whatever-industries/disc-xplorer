@@ -3603,56 +3603,59 @@ function App() {
             </button>
             {showTools && (
               <div className="tools-menu">
-                <button type="button" className="tools-menu-item" disabled={!imagePath}
-                  onClick={() => { setShowTools(false); setDiscInfoPath(imagePath); }}>
-                  <span>{tr("Disc Info")}</span>
-                </button>
-                {audioCd.available && <button type="button" className="tools-menu-item"
-                  onClick={() => { setShowTools(false); audioCd.showAlbum(); }}>
-                  <span>{tr("Look Up Album")}</span>
-                  {audioCd.releases > 0 && <span className="audio-cd-matches">{tr("{0} matches", audioCd.releases)}</span>}
-                </button>}
-                {audioCd.available && <button type="button" className="tools-menu-item"
-                  onClick={() => { setShowTools(false); audioCd.startVerification(); }}>
-                  <span>{tr("Verify Audio Rip")}</span>
-                </button>}
-                {audioCd.available && cueTracks.length > 0 && cueTracks.every(track => !track.is_data) &&
-                  <button type="button" className="tools-menu-item"
-                    onClick={() => { setShowTools(false); void exportFlacAlbum(); }}>
-                    <span>{tr("Export Album as FLAC + CUE")}</span>
+                {/* These need an open image, which the launch page never has. */}
+                {!showLaunch && <>
+                  <button type="button" className="tools-menu-item" disabled={!imagePath}
+                    onClick={() => { setShowTools(false); setDiscInfoPath(imagePath); }}>
+                    <span>{tr("Disc Info")}</span>
+                  </button>
+                  {audioCd.available && <button type="button" className="tools-menu-item"
+                    onClick={() => { setShowTools(false); audioCd.showAlbum(); }}>
+                    <span>{tr("Look Up Album")}</span>
+                    {audioCd.releases > 0 && <span className="audio-cd-matches">{tr("{0} matches", audioCd.releases)}</span>}
                   </button>}
-                <button type="button" className="tools-menu-item" disabled={!sourceImagePath}
-                  title={tr("Sector View (opens in its own window)")}
-                  onClick={() => {
-                    setShowTools(false);
-                    invoke("open_sector_view_window", { imagePath: sourceImagePath, lba: 0, compareImagePath: null }).catch(() => {});
-                  }}>
-                  <span>{tr("Sector View")}</span>
-                </button>
-                <button type="button" className="tools-menu-item" disabled={!imagePath}
-                  title={tr("Dates & Times — PVD volume dates + latest file/folder date on the whole disc")}
-                  onClick={() => {
-                    setShowTools(false);
-                    setDateReport("loading");
-                    const selection = physicalDriveSelection.current;
-                    invoke<DateReport>("disc_date_report", { imagePath, filesystem: null })
-                      .then((report) => setDateReport(selection === physicalDriveSelection.current ? report : null))
-                      .catch((e) => { setDateReport(null); setError(String(e)); });
-                  }}>
-                  <span>{tr("Dates & Times")}</span>
-                </button>
-                <button type="button" className="tools-menu-item" disabled={!imagePath || viewMode !== "filesystem"}
-                  title={tr("Export file list (CSV / JSON / TXT / DFXML)")}
-                  onClick={() => { setShowTools(false); void exportFileList(); }}>
-                  <span>{tr("Export File List")}</span>
-                </button>
-                <button type="button" className="tools-menu-item"
-                  disabled={!sourceImagePath || !/\.(iso|cue)$/i.test(sourceImagePath)}
-                  title={tr("Skeleton creation supports ISO and CUE/BIN images.")}
-                  onClick={() => { setShowTools(false); setSkeletonImagePath(sourceImagePath); }}>
-                  <span>{tr("Create Skeleton")}</span>
-                </button>
-                <div className="tools-menu-separator" role="separator" />
+                  {audioCd.available && <button type="button" className="tools-menu-item"
+                    onClick={() => { setShowTools(false); audioCd.startVerification(); }}>
+                    <span>{tr("Verify Audio Rip")}</span>
+                  </button>}
+                  {audioCd.available && cueTracks.length > 0 && cueTracks.every(track => !track.is_data) &&
+                    <button type="button" className="tools-menu-item"
+                      onClick={() => { setShowTools(false); void exportFlacAlbum(); }}>
+                      <span>{tr("Export Album as FLAC + CUE")}</span>
+                    </button>}
+                  <button type="button" className="tools-menu-item" disabled={!sourceImagePath}
+                    title={tr("Sector View (opens in its own window)")}
+                    onClick={() => {
+                      setShowTools(false);
+                      invoke("open_sector_view_window", { imagePath: sourceImagePath, lba: 0, compareImagePath: null }).catch(() => {});
+                    }}>
+                    <span>{tr("Sector View")}</span>
+                  </button>
+                  <button type="button" className="tools-menu-item" disabled={!imagePath}
+                    title={tr("Dates & Times — PVD volume dates + latest file/folder date on the whole disc")}
+                    onClick={() => {
+                      setShowTools(false);
+                      setDateReport("loading");
+                      const selection = physicalDriveSelection.current;
+                      invoke<DateReport>("disc_date_report", { imagePath, filesystem: null })
+                        .then((report) => setDateReport(selection === physicalDriveSelection.current ? report : null))
+                        .catch((e) => { setDateReport(null); setError(String(e)); });
+                    }}>
+                    <span>{tr("Dates & Times")}</span>
+                  </button>
+                  <button type="button" className="tools-menu-item" disabled={!imagePath || viewMode !== "filesystem"}
+                    title={tr("Export file list (CSV / JSON / TXT / DFXML)")}
+                    onClick={() => { setShowTools(false); void exportFileList(); }}>
+                    <span>{tr("Export File List")}</span>
+                  </button>
+                  <button type="button" className="tools-menu-item"
+                    disabled={!sourceImagePath || !/\.(iso|cue)$/i.test(sourceImagePath)}
+                    title={tr("Skeleton creation supports ISO and CUE/BIN images.")}
+                    onClick={() => { setShowTools(false); setSkeletonImagePath(sourceImagePath); }}>
+                    <span>{tr("Create Skeleton")}</span>
+                  </button>
+                  <div className="tools-menu-separator" role="separator" />
+                </>}
                 <button type="button"
                   className="tools-menu-item"
                   onClick={() => { setShowTools(false); setShowBatch(true); void scanBatch(); }}
