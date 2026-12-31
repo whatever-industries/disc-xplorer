@@ -541,7 +541,7 @@ fn detect_sector_format_at(path: &Path, offset: u64) -> (u64, u64) {
 }
 
 fn detect_filesystems_raw(path: &Path) -> Vec<String> {
-    if fs::metadata(path).map(|meta| meta.len() == 0).unwrap_or(true) {
+    if fs::metadata(path).map(|meta| meta.is_file() && meta.len() == 0).unwrap_or(true) {
         return Vec::new();
     }
     let track = raw_data_track(path);
@@ -1154,18 +1154,28 @@ fn parse_nrg_for_data_track(path: &Path) -> Result<DataTrack, String> {
                     } else {
                         u32::from_be_bytes(c[tp + 20..tp + 24].try_into().unwrap_or([0; 4])) as u64
                     };
-                    if track_off < len as u64 {
-                        let (_, udo) = detect_sector_format_at(path, track_off);
+                    if track_off < chunk_offset as u64 {
+                        let (stride, udo) = detect_sector_format_at(path, track_off);
+                        // A backup UDF anchor is relative to the end of this
+                        // track, before any following tracks or Nero chunks.
+                        let end = if tag == b"DAOX" {
+                            u64::from_be_bytes(c[tp + 32..tp + 40].try_into().unwrap_or_default())
+                        } else {
+                            u32::from_be_bytes(c[tp + 24..tp + 28].try_into().unwrap_or_default()) as u64
+                        };
+                        let end = if end > track_off { end.min(chunk_offset as u64) } else { chunk_offset as u64 };
+                        let sector_count = (end - track_off) / stride;
+                        if sector_count == 0 { return Err("Incomplete NRG data track".into()); }
                         let lba_off = if udo > 0 { sector_lba_at(path, track_off) } else { 0 };
                         return Ok(DataTrack {
                             bin_path: path.to_path_buf(),
                             track_offset: track_off,
                             user_data_offset: udo,
-                            stride: RAW_SECTOR_SIZE,
+                            stride,
                             lba_offset: lba_off,
                             descramble: false,
                             form2_edc_reserved: false,
-                            sector_count: 0,
+                            sector_count,
                         });
                     }
                 }
@@ -7431,8 +7441,13 @@ fn open_udf_fs(track: &DataTrack) -> Result<udf_filesystem::UdfFs, String> {
 }
 
 fn selected_udf(track: &DataTrack, filesystem: &Option<String>) -> Option<Result<udf_filesystem::UdfFs, String>> {
-    if !fs_matches_udf(filesystem) { return None; }
-    udf_filesystem::UdfFs::probe(track)
+    // Automatic browsing can still use the ISO tree on a damaged bridge
+    // disc. An explicit UDF selection must return the UDF error instead.
+    match filesystem.as_deref() {
+        None => udf_filesystem::UdfFs::probe(track).filter(Result::is_ok),
+        Some(name) if name.starts_with("UDF") => Some(open_udf_fs(track)),
+        _ => None,
+    }
 }
 
 fn open_hfs_fs(track: &DataTrack) -> Result<hfs_filesystem::HfsFs, String> {
@@ -9109,10 +9124,6 @@ fn open_iso_image(path: &str, track: &DataTrack) -> Result<ISO9660<MultiTrackBin
 // Returns true when filesystem is None (auto-detect) OR explicitly matches target.
 fn fs_matches(fs: &Option<String>, target: &str) -> bool {
     fs.as_deref().map_or(true, |s| s == target)
-}
-
-fn fs_matches_udf(fs: &Option<String>) -> bool {
-    fs.as_deref().map_or(true, |s| s.starts_with("UDF"))
 }
 
 fn fs_matches_gcm(fs: &Option<String>) -> bool {

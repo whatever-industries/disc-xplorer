@@ -210,26 +210,40 @@ impl UdfFs {
     // an open sequential session (UDF 2.60 §6.11.2).
     pub(super) fn probe(track: &DataTrack) -> Option<Result<Self, String>> {
         let mut file = File::open(&track.bin_path).ok()?;
+        // Block devices can report zero via stat. Reads below always seek
+        // absolutely, so asking the device for its end position is safe.
+        let len = file.seek(SeekFrom::End(0)).ok();
+        Self::probe_file(track, file, len)
+    }
+
+    fn probe_file(track: &DataTrack, mut file: File, len: Option<u64>) -> Option<Result<Self, String>> {
         if track.user_data_offset.checked_add(SECTOR_LOGICAL)? > track.stride
             || (track.descramble && track.user_data_offset + SECTOR_LOGICAL > crate::RAW_SECTOR_SIZE)
         {
             return None;
         }
         let mut track = track.clone();
-        let available = file.metadata().ok()?.len().checked_sub(track.track_offset)?
-            .checked_div(track.stride)?;
-        if track.sector_count == 0 || track.sector_count > available {
-            track.sector_count = available;
+        if let Some(bytes) = len.filter(|&n| n != 0) {
+            let available = bytes.checked_sub(track.track_offset)? / track.stride;
+            if available == 0 { return None; }
+            if track.sector_count == 0 || track.sector_count > available {
+                track.sector_count = available;
+            }
         }
         // The UDF reader uses track-relative sectors, even in a raw BIN.
         track.lba_offset = 0;
-        let last = track.sector_count.checked_sub(1)?;
+        let last = track.sector_count.checked_sub(1);
+        if last.is_none() {
+            // No known end. Only try fixed anchors, and limit absolute reads
+            // to representable byte offsets. The device enforces its own EOF.
+            track.sector_count = (u64::MAX - track.track_offset) / track.stride;
+        }
         let mut primary = None;
         let mut have_anchor = false;
-        let anchors = [Some(256), last.checked_sub(256), Some(last), Some(512)];
+        let anchors = [Some(256), last.and_then(|n| n.checked_sub(256)), last, Some(512)];
         for (index, lba) in anchors.into_iter().enumerate() {
             let Some(lba) = lba else { continue };
-            if lba > last || (index == 3 && have_anchor) { continue; }
+            if lba >= track.sector_count || (index == 3 && have_anchor) { continue; }
             let Some(anchor) = crate::read_track_logical(&mut file, &track, lba) else { continue };
             if tag_id(&anchor) != TAG_AVDP || !tag_valid(&anchor) { continue; }
             // Some PS2 mastering tools include the padding through the end
@@ -975,6 +989,73 @@ mod tests {
         block[12..16].copy_from_slice(&location.to_le_bytes());
         block[4] = 0;
         block[4] = block[..16].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+    }
+
+    #[test]
+    fn fixed_anchors_work_when_the_drive_cannot_report_its_size() {
+        for lba in [256, 512] {
+            let (_temp, iso) = damaged(|_| {});
+            if lba == 512 {
+                let mut image = std::fs::read(&iso).unwrap();
+                image.resize(513 * BLOCK_SIZE, 0);
+                image.copy_within(256 * BLOCK_SIZE..257 * BLOCK_SIZE, 512 * BLOCK_SIZE);
+                image[256 * BLOCK_SIZE..257 * BLOCK_SIZE].fill(0);
+                seal(&mut image[512 * BLOCK_SIZE..], 512, 512);
+                std::fs::write(&iso, image).unwrap();
+            }
+            let mut track = crate::raw_data_track(&iso);
+            track.sector_count = 0;
+            for len in [Some(0), None] {
+                let mut fs = UdfFs::probe_file(&track, File::open(&iso).unwrap(), len).unwrap().unwrap();
+                assert_eq!(fs.list_directory("/").unwrap()[0].name, "BIG.BIN");
+            }
+        }
+    }
+
+    #[test]
+    fn cooked_nero_track_uses_its_own_last_sector() {
+        let (temp, iso) = damaged(|_| {});
+        let nrg = temp.0.join("bridge.nrg");
+        let mut image = std::fs::read(&iso).unwrap();
+        let end = image.len() as u32;
+        let last = image.len() / BLOCK_SIZE - 1;
+        image.copy_within(256 * BLOCK_SIZE..257 * BLOCK_SIZE, last * BLOCK_SIZE);
+        image[256 * BLOCK_SIZE..257 * BLOCK_SIZE].fill(0);
+        seal(&mut image[last * BLOCK_SIZE..], last as u32, 512);
+        // Data from another track follows the UDF track before the DAO info.
+        image.extend_from_slice(&[0; BLOCK_SIZE]);
+        let chunks = image.len() as u32;
+        image.extend_from_slice(b"DAOI");
+        image.extend_from_slice(&52u32.to_be_bytes());
+        image.extend_from_slice(&[0; 48]);
+        image.extend_from_slice(&end.to_be_bytes());
+        image.extend_from_slice(&chunks.to_be_bytes());
+        image.extend_from_slice(b"NERO");
+        std::fs::write(&nrg, image).unwrap();
+        let track = crate::parse_nrg_for_data_track(&nrg).unwrap();
+        assert_eq!(track.stride, 2048);
+        assert_eq!(track.sector_count, last as u64 + 1);
+        let output = temp.0.join("file.bin");
+        extract(&nrg, &output).unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), [0xa5; 4]);
+    }
+
+    #[test]
+    fn damaged_udf_does_not_hide_a_working_iso_view() {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let path = temp.0.join("bridge.iso");
+        let mut image = include_bytes!("../crates/iso9660/test.iso").to_vec();
+        let anchor = &mut image[256 * BLOCK_SIZE..257 * BLOCK_SIZE];
+        anchor.fill(0);
+        anchor[..2].copy_from_slice(&TAG_AVDP.to_le_bytes());
+        seal(anchor, 256, 512);
+        std::fs::write(&path, &image).unwrap();
+        let list = |fs| crate::list_disc_contents(path.to_string_lossy().into_owned(), "/".into(), fs, false);
+        assert!(!list(None).unwrap().is_empty());
+        assert!(list(Some("UDF".into())).is_err());
+        image[256 * BLOCK_SIZE] = 0;
+        std::fs::write(&path, image).unwrap();
+        assert!(list(Some("UDF".into())).is_err());
     }
 
     #[test]
