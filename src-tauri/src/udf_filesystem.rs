@@ -443,38 +443,50 @@ impl UdfFs {
         let mut pos = 0;
         let mut spare = Vec::new();
         let mut cached = None;
+        let mut gap = false;
+        let length = data.len();
+        let block_end = |i: usize| blocks.get(i + 1).map_or(length, |&(offset, _)| offset);
         while pos < data.len() {
             let i = blocks.partition_point(|&(start, _)| start <= pos) - 1;
             let (_, lbn) = blocks[i];
-            if let Some(size) = valid(&data[pos..], lbn) {
-                pos += size;
-                continue;
+            let mut size = valid(&data[pos..], lbn);
+            if size.is_none() {
+                spare.clear();
+                for (j, &(offset, block)) in blocks.iter().enumerate().skip(i) {
+                    let Some(addr) = self.mirror.block(block) else { break };
+                    if cached.as_ref().is_none_or(|&(prev, _)| prev != addr) {
+                        let Ok(sec) = self.metadata_sector(addr) else { break };
+                        cached = Some((addr, sec));
+                    }
+                    if let Some((_, sec)) = &cached {
+                        spare.extend_from_slice(&sec[pos.saturating_sub(offset)..block_end(j) - offset]);
+                    }
+                    if spare.len() >= 38 && fid_size(&spare).is_none_or(|n| spare.len() >= n) {
+                        break;
+                    }
+                }
+                size = valid(&spare, lbn);
+                if let Some(n) = size {
+                    data[pos..pos + n].copy_from_slice(&spare[..n]);
+                } else {
+                    // Only a trailing run of zeros is padding. Check each
+                    // following block in both copies for surviving records.
+                    let end = block_end(i);
+                    if pos > 0 && data[pos..end].iter().all(|&b| b == 0)
+                        && (self.mirror.runs.is_empty()
+                            || spare.get(..end - pos).is_some_and(|s| s.iter().all(|&b| b == 0)))
+                    {
+                        pos = end;
+                        gap = true;
+                        continue;
+                    }
+                }
             }
-            spare.clear();
-            for &(offset, block) in &blocks[i..] {
-                let Some(addr) = self.mirror.block(block) else { break };
-                if cached.as_ref().is_none_or(|&(prev, _)| prev != addr) {
-                    let Ok(sec) = self.metadata_sector(addr) else { break };
-                    cached = Some((addr, sec));
-                }
-                if let Some((_, sec)) = &cached {
-                    spare.extend_from_slice(&sec[pos.saturating_sub(offset)..]);
-                }
-                if spare.len() >= 38 && fid_size(&spare).is_none_or(|size| spare.len() >= size) {
-                    break;
-                }
-            }
-            let Some(size) = valid(&spare, lbn).filter(|&size| size <= data.len() - pos) else {
-                // A directory may include trailing zero padding. Only accept
-                // it after at least one record and after consulting the mirror,
-                // so an erased primary still recovers the missing entries.
-                if pos > 0 && data[pos..].iter().all(|&b| b == 0) && spare.iter().all(|&b| b == 0) {
-                    break;
-                }
+            if gap || size.is_none() {
                 listing::damaged("UDF: damaged directory in metadata partition");
-                break;
-            };
-            data[pos..pos + size].copy_from_slice(&spare[..size]);
+            }
+            let Some(size) = size else { break };
+            gap = false;
             pos += size;
         }
     }
@@ -1378,6 +1390,32 @@ mod tests {
                 if erase { b[5].fill(0); }
             });
             assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+        }
+    }
+
+    #[test]
+    fn metadata_mirror_distinguishes_padding_from_a_gap_before_another_record() {
+        for later_record in [false, true] {
+            let mut data = vec![0; BLOCK_SIZE + 48];
+            let (_temp, iso) = mirrored(|b| {
+                data[..48].copy_from_slice(&b[5][..48]);
+                seal(&mut data, 1, 48);
+                b[8].copy_from_slice(&data[..BLOCK_SIZE]);
+                b[11].fill(0);
+                if later_record {
+                    b[11][..48].copy_from_slice(&data[..48]);
+                    b[11][39] = b'X';
+                    seal(b[11], 2, 48);
+                }
+                b[11][48] = 0xff; // outside the directory
+            });
+            let mut fs = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
+            let (_, damage) = listing::watch(|| {
+                fs.recover_directory(&mut data, &[(0, 1), (BLOCK_SIZE, 2)]);
+            });
+            assert_eq!(damage.is_some(), later_record);
+            let (entries, _) = parse_fids(&data);
+            assert_eq!(entries.len(), if later_record { 2 } else { 1 });
         }
     }
 
