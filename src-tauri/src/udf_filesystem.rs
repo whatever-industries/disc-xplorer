@@ -465,6 +465,12 @@ impl UdfFs {
                 }
             }
             let Some(size) = valid(&spare, lbn).filter(|&size| size <= data.len() - pos) else {
+                // A directory may include trailing zero padding. Only accept
+                // it after at least one record and after consulting the mirror,
+                // so an erased primary still recovers the missing entries.
+                if pos > 0 && data[pos..].iter().all(|&b| b == 0) && spare.iter().all(|&b| b == 0) {
+                    break;
+                }
                 listing::damaged("UDF: damaged directory in metadata partition");
                 break;
             };
@@ -907,18 +913,18 @@ impl UdfFs {
         }
 
         // ── File Set Descriptor ───────────────────────────────────────────────────
-        let fsd_primary = self.read_descriptor(fsd_lbn as u64, fsd_part_ref, TAG_FSD)?;
-        let fsd = if tag_id(&fsd_primary) == TAG_FSD {
-            fsd_primary
-        } else if fsd_lbn != 0 {
-            let fsd_lbn0 = self.read_descriptor(0, fsd_part_ref, TAG_FSD)?;
-            if tag_id(&fsd_lbn0) == TAG_FSD {
-                fsd_lbn0
-            } else {
+        // A wrong pointer can fail validation on both copies before the
+        // caller sees a tag. Still try the conventional location at block 0.
+        let mut read_fsd = |lbn| {
+            let sec = self.read_descriptor(lbn, fsd_part_ref, TAG_FSD)?;
+            if tag_id(&sec) != TAG_FSD {
                 return Err("UDF: File Set Descriptor not found".to_string());
             }
-        } else {
-            return Err("UDF: File Set Descriptor not found".to_string());
+            Ok(sec)
+        };
+        let fsd = match read_fsd(fsd_lbn.into()) {
+            Err(_) if fsd_lbn != 0 => read_fsd(0)?,
+            result => result?,
         };
 
         // RootDirectoryICB long_ad at offset 400: LBN at 404, PartRef at 408.
@@ -1262,6 +1268,7 @@ mod tests {
         b[2][408] = 1;
         seal(b[2], 0, 512);
         let fid = b[3][176..224].to_vec();
+        b[5].fill(0); // clear the original file data before using this block as a directory
         b[5][..48].copy_from_slice(&fid);
         b[5][28] = 1;
         seal(b[5], 3, 48);
@@ -1355,6 +1362,34 @@ mod tests {
             b[9][24..32].copy_from_slice(&descriptor(0, 4096, 11)[..8]);
             seal(b[9], 9, 32);
         });
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+    }
+
+    #[test]
+    fn metadata_mirror_checks_the_mirror_before_accepting_directory_padding() {
+        for erase in [false, true] {
+            let (_temp, iso) = mirrored(|b| {
+                // One 48-byte record, followed by padding in both copies.
+                for i in [3, 8] {
+                    b[i][56..64].copy_from_slice(&2048u64.to_le_bytes());
+                    b[i][176..184].copy_from_slice(&descriptor(0, 2048, 3)[..8]);
+                    seal(b[i], 1, 184);
+                }
+                if erase { b[5].fill(0); }
+            });
+            assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+        }
+    }
+
+    #[test]
+    fn metadata_mirror_retries_block_zero_for_a_wrong_file_set_pointer() {
+        let (_temp, iso) = mirrored(|b| b[2].fill(0));
+        // Both copies contain a root entry at LBN 1. Only the mirror
+        // contains the valid file set descriptor at LBN 0.
+        let mut f = OpenOptions::new().write(true).open(&iso).unwrap();
+        f.seek(SeekFrom::Start(258 * SECTOR_LOGICAL + 252)).unwrap();
+        f.write_all(&1u32.to_le_bytes()).unwrap();
+        drop(f);
         assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
     }
 
