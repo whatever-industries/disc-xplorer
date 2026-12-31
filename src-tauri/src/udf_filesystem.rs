@@ -983,12 +983,14 @@ impl UdfFs {
 
     fn read_entry_info(&mut self, icb_lbn: u32, part_ref: u16) -> Result<(u64, String), String> {
         let fe = self.read_descriptor(icb_lbn as u64, part_ref, TAG_FILE_ENTRY)?;
-        if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) {
-            return Err("UDF: damaged file entry".into());
-        }
-        let size = le64(&fe, 56);
-        let modified = udf_timestamp(&fe[84..96]);
-        Ok((size, modified))
+        // ECMA-167 Part 4 §§14.9 and 14.17. The extended entry inserts
+        // an eight-byte Object Size after Information Length, before the dates.
+        let modified = match tag_id(&fe) {
+            TAG_FILE_ENTRY => &fe[84..96],
+            TAG_EXT_FILE_ENTRY => &fe[92..104],
+            _ => return Err("UDF: damaged file entry".into()),
+        };
+        Ok((le64(&fe, 56), udf_timestamp(modified)))
     }
 
     fn resolve(&mut self, path: &str) -> Result<(u32, u16), String> {
@@ -1801,6 +1803,31 @@ mod tests {
             write_image(&iso, long, expected.len() as u64, &first, &[&continuation, &tail]);
             extract(&iso, &output).unwrap();
             assert_eq!(std::fs::read(&output).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn modification_time_uses_the_file_entry_layout() {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        for extended in [false, true] {
+            let iso = temp.0.join(if extended { "extended.iso" } else { "regular.iso" });
+            write_image(&iso, extended, 4, &[descriptor(0, 4, FIRST_DATA)], &[]);
+            let mut image = std::fs::read(&iso).unwrap();
+            let entry = &mut image[(PARTITION_START + 2) * BLOCK_SIZE..];
+            // Access, modification and creation/attribute times are distinct.
+            let access = if extended { 80 } else { 72 };
+            for (i, day) in [27, 29, 28].into_iter().enumerate() {
+                let offset = access + i * 12;
+                entry[offset..offset + 12].copy_from_slice(&[
+                    0, 0x10, 0xe8, 0x07, 2, day, 13, 14, 15, 16, 17, 18,
+                ]);
+            }
+            seal(entry, 2, if extended { 232 } else { 184 });
+            std::fs::write(&iso, image).unwrap();
+
+            let mut fs = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
+            let entries = fs.list_directory("/").unwrap();
+            assert_eq!(entries[0].modified, "2024-02-29 13:14:15", "extended={extended}");
         }
     }
 
