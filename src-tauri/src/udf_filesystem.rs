@@ -46,6 +46,7 @@ impl SparingTable {
 pub struct UdfFs {
     file: File,
     track: DataTrack,
+    read_limit: u64,
     partition_start: u64,
     partition_blocks: u64,
     pub volume_name: String,
@@ -233,17 +234,19 @@ impl UdfFs {
         // The UDF reader uses track-relative sectors, even in a raw BIN.
         track.lba_offset = 0;
         let last = track.sector_count.checked_sub(1);
-        if last.is_none() {
-            // No known end. Only try fixed anchors, and limit absolute reads
-            // to representable byte offsets. The device enforces its own EOF.
-            track.sector_count = (u64::MAX - track.track_offset) / track.stride;
-        }
+        // Keep an unknown recorded length distinct from the maximum safe
+        // byte offset. Never search for a backup at an invented track end.
+        let read_limit = if last.is_none() {
+            (u64::MAX - track.track_offset) / track.stride
+        } else {
+            track.sector_count
+        };
         let mut primary = None;
         let mut have_anchor = false;
         let anchors = [Some(256), last.and_then(|n| n.checked_sub(256)), last, Some(512)];
         for (index, lba) in anchors.into_iter().enumerate() {
             let Some(lba) = lba else { continue };
-            if lba >= track.sector_count || (index == 3 && have_anchor) { continue; }
+            if lba >= read_limit || (index == 3 && have_anchor) { continue; }
             let Some(anchor) = crate::read_track_logical(&mut file, &track, lba) else { continue };
             if tag_id(&anchor) != TAG_AVDP || !tag_valid(&anchor) { continue; }
             // Some PS2 mastering tools include the padding through the end
@@ -258,6 +261,7 @@ impl UdfFs {
             let mut fs = Self {
                 file: file.try_clone().ok()?,
                 track: track.clone(),
+                read_limit,
                 partition_start: 0,
                 partition_blocks: 0,
                 volume_name: String::new(),
@@ -286,7 +290,7 @@ impl UdfFs {
     }
 
     fn phys(&mut self, lba: u64) -> Result<[u8; 2048], String> {
-        if lba >= self.track.sector_count {
+        if lba >= self.read_limit {
             return Err(format!("UDF: sector {lba} outside track"));
         }
         crate::read_track_logical(&mut self.file, &self.track, lba)
@@ -297,6 +301,17 @@ impl UdfFs {
         self.phys(self.partition_start + lbn)
     }
 
+    // Both the metadata ICB and its extents use the underlying physical
+    // or sparable partition, independent of the order of partition maps.
+    fn metadata_sector(&mut self, lbn: u64) -> Result<[u8; 2048], String> {
+        if let Some(table) = &self.sparing {
+            if let Some(sector) = table.translate(table.part_ref, lbn) {
+                return self.phys(sector);
+            }
+        }
+        self.logical(lbn)
+    }
+
     fn read_sector_for_part(&mut self, lbn: u64, part_ref: u16) -> Result<[u8; 2048], String> {
         if self.vat_part_ref != u16::MAX && part_ref == self.vat_part_ref {
             let physical = self.vat.get(lbn as usize).copied()
@@ -305,7 +320,7 @@ impl UdfFs {
             return self.logical(u64::from(physical));
         }
         if self.meta_part_ref != u16::MAX && part_ref == self.meta_part_ref {
-            return self.logical(self.meta_lbn_offset + lbn);
+            return self.metadata_sector(self.meta_lbn_offset + lbn);
         }
         if let Some(table) = &self.sparing {
             if let Some(sector) = table.translate(part_ref, lbn) {
@@ -472,7 +487,17 @@ impl UdfFs {
     // UDF 1.50 §2.2.10 and UDF 2.60 §2.2.11. The file type distinguishes
     // the layouts even when the integrity descriptor is absent or stale.
     fn load_vat(&mut self, physical_ref: u16) -> Result<(), String> {
-        let end = self.track.sector_count.min(self.partition_start + self.partition_blocks);
+        let mut end = self.read_limit.min(self.partition_start + self.partition_blocks);
+        if self.track.sector_count == 0 {
+            // A CD-R partition can describe the entire blank medium. If the
+            // drive has no size, find the end of its readable prefix using
+            // at most 32 probes, then apply the normal bounded VAT search.
+            let mut low = self.partition_start;
+            while low < end {
+                let mid = low + (end - low) / 2;
+                if self.phys(mid).is_ok() { low = mid + 1; } else { end = mid; }
+            }
+        }
         for lba in (end.saturating_sub(256).max(self.partition_start)..end).rev() {
             let Ok(fe) = self.phys(lba) else { continue };
             if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY)
@@ -555,7 +580,7 @@ impl UdfFs {
                 let original = u64::from(le32(entry, 0));
                 if original < 0xffff_fff0 {
                     let mapped = u64::from(le32(entry, 4));
-                    if !original.is_multiple_of(packet) || mapped + packet > self.track.sector_count
+                    if !original.is_multiple_of(packet) || mapped + packet > self.read_limit
                         || replacements.insert(original, mapped).is_some()
                     {
                         continue 'copies;
@@ -565,6 +590,32 @@ impl UdfFs {
             newest = Some((sequence, SparingTable { part_ref, packet, replacements }));
         }
         newest.map(|(_, table)| table).ok_or_else(|| "UDF: no valid sparing table found".into())
+    }
+
+    fn load_metadata(&mut self, index: u16, icb: u32, fsd_lbn: u32) {
+        let Ok(fe) = self.metadata_sector(u64::from(icb)) else { return };
+        if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) { return; }
+        let (flags, size, ea, ad, base) = Self::fe_layout(&fe);
+        let ad_size = match flags & 7 {
+            0 => 8,
+            1 => 16,
+            _ => return,
+        };
+        let start = base + le32(&fe, ea) as usize;
+        if start + ad_size <= fe.len() && le32(&fe, ad) as usize >= ad_size {
+            self.meta_lbn_offset = u64::from(le32(&fe, start + 4));
+            self.meta_part_ref = index;
+        } else if size > 0 {
+            // Missing extent descriptor. Search for the file set in the
+            // backing partition, following replacements along the way.
+            for lbn in u64::from(fsd_lbn)..131072 {
+                if self.metadata_sector(lbn).is_ok_and(|sec| tag_id(&sec) == TAG_FSD) {
+                    self.meta_lbn_offset = lbn - u64::from(fsd_lbn);
+                    self.meta_part_ref = index;
+                    break;
+                }
+            }
+        }
     }
 
     fn init(&mut self, avdp: &[u8; 2048]) -> Result<(), String> {
@@ -613,6 +664,7 @@ impl UdfFs {
 
         // ── Partition Maps ────────────────────────────────────────────────────────
         let mut physical_ref = None;
+        let mut metadata = None;
         if let Some(ref lvd) = lvd_sec {
             let map_table_len = le32(lvd, 264) as usize;
             let num_pms = le32(lvd, 268) as usize;
@@ -631,44 +683,7 @@ impl UdfFs {
                     let ident = &lvd[pm_off + 5..pm_off + 28];
 
                     if ident.starts_with(b"*UDF Metadata Partition") {
-                        // MetadataFileLocation is at pm_off + 40 (after type+len+reserved+EntityID+VSN+PN)
-                        if pm_off + 44 <= pm_area_end {
-                            let meta_file_icb = le32(lvd, pm_off + 40);
-                            if let Ok(meta_fe) = self.logical(meta_file_icb as u64) {
-                                let ftag = tag_id(&meta_fe);
-                                if ftag == TAG_FILE_ENTRY || ftag == TAG_EXT_FILE_ENTRY {
-                                    let (icb_flags, info_len, l_ea_off, l_ad_off, alloc_base) =
-                                        Self::fe_layout(&meta_fe);
-                                    let alloc_type = icb_flags & 0x0007;
-                                    let l_ea = le32(&meta_fe, l_ea_off) as usize;
-                                    let l_ad = le32(&meta_fe, l_ad_off) as usize;
-                                    if alloc_type == 0 || alloc_type == 1 {
-                                        let ad_start = alloc_base + l_ea;
-                                        let ad_end = (ad_start + l_ad).min(2048);
-                                        let ad_size = if alloc_type == 0 { 8usize } else { 16 };
-                                        if ad_start + ad_size <= ad_end {
-                                            let lbn_off = ad_start + 4;
-                                            self.meta_lbn_offset = le32(&meta_fe, lbn_off) as u64;
-                                            self.meta_part_ref = pm_idx;
-                                        } else if info_len > 0 {
-                                            // l_ad=0 but file has data: scan entire disc for FSD.
-                                            // The metadata file area start = physical FSD lba - partition_start - fsd_lbn.
-                                            let fsd_lbn_hint = fsd_lbn as u64;
-                                            for probe in 0u64..131072 {
-                                                if let Ok(sec) = self.phys(probe) {
-                                                    if tag_id(&sec) == TAG_FSD {
-                                                        let probe_part_rel = probe.saturating_sub(self.partition_start);
-                                                        self.meta_lbn_offset = probe_part_rel.saturating_sub(fsd_lbn_hint);
-                                                        self.meta_part_ref = pm_idx;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        metadata = Some((pm_idx, le32(lvd, pm_off + 40)));
                     } else if ident == b"*UDF Sparable Partition" {
                         self.sparing = Some(self.load_sparing(&lvd[pm_off..pm_off + pm_len], pm_idx)?);
                     } else if ident.starts_with(b"*UDF Virtual Partition") {
@@ -679,6 +694,10 @@ impl UdfFs {
                 pm_off += pm_len;
                 pm_idx += 1;
             }
+        }
+
+        if let Some((index, icb)) = metadata {
+            self.load_metadata(index, icb, fsd_lbn);
         }
 
         // ── LVID version detection ────────────────────────────────────────────────
@@ -989,6 +1008,60 @@ mod tests {
         block[12..16].copy_from_slice(&location.to_le_bytes());
         block[4] = 0;
         block[4] = block[..16].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+    }
+
+    #[test]
+    fn unknown_drive_size_does_not_make_partition_capacity_the_vat_position() {
+        let (_temp, iso) = virtual_image(true, true, 3);
+        let mut image = std::fs::read(&iso).unwrap();
+        let length = 257 * BLOCK_SIZE + 192;
+        image[length..length + 4].copy_from_slice(&2000u32.to_le_bytes());
+        std::fs::write(&iso, image).unwrap();
+        let mut track = crate::raw_data_track(&iso);
+        track.sector_count = 0;
+        let mut fs = UdfFs::probe_file(&track, File::open(&iso).unwrap(), None).unwrap().unwrap();
+        assert_eq!(fs.vat, [0, 1, 3]);
+        assert_eq!(fs.list_directory("/").unwrap()[0].name, "BIG.BIN");
+    }
+
+    #[test]
+    fn metadata_entry_and_its_contents_follow_packet_replacements() {
+        for meta in [0, 1] {
+            let (_temp, iso) = damaged(|image| {
+                let lvd = &mut image[258 * BLOCK_SIZE..];
+                lvd[256] = meta;
+                lvd[264] = 128;
+                lvd[268] = 2;
+                let maps = &mut lvd[440..568];
+                maps[..2].copy_from_slice(&[2, 64]);
+                maps[64..66].copy_from_slice(&[2, 64]);
+                let m = 64 * meta as usize;
+                maps[m + 5..m + 28].copy_from_slice(b"*UDF Metadata Partition");
+                let s = 64 - m;
+                maps[s + 5..s + 28].copy_from_slice(b"*UDF Sparable Partition");
+                maps[s + 40] = 32;
+                maps[s + 42] = 1;
+                maps[s + 44] = 64;
+                maps[s + 48] = 32;
+                let table = &mut image[32 * BLOCK_SIZE..];
+                table[17..35].copy_from_slice(b"*UDF Sparing Table");
+                table[48] = 1;
+                table[60] = 160;
+                seal(table, 32, 64);
+                // The metadata file entry is in block 0 of the spare packet.
+                // Its first extent begins at block 1 and contains the tree.
+                image.copy_within(PARTITION_START * BLOCK_SIZE.., 161 * BLOCK_SIZE);
+                image[PARTITION_START * BLOCK_SIZE..].fill(0);
+                let packet = &mut image[160 * BLOCK_SIZE..];
+                packet[..2].copy_from_slice(&TAG_FILE_ENTRY.to_le_bytes());
+                packet[27] = 250;
+                packet[172] = 8;
+                packet[176..184].copy_from_slice(&descriptor(0, 6144, 1)[..8]);
+                packet[BLOCK_SIZE + 408] = meta;
+                packet[2 * BLOCK_SIZE + 176 + 28] = meta;
+            });
+            assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+        }
     }
 
     #[test]
