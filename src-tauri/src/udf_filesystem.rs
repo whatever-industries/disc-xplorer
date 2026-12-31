@@ -204,6 +204,25 @@ fn parse_fids(data: &[u8]) -> (Vec<Fid>, bool) {
     (fids, damaged)
 }
 
+// The partition can span the full capacity of a partly recorded CD-R.
+// Estimate the exclusive recorded end only when the drive reports no size.
+fn recorded_end(mut low: u64, mut end: u64, mut readable: impl FnMut(u64) -> bool) -> u64 {
+    if low < end && readable(end - 1) { return end; }
+    while low < end {
+        let mid = low + (end - low) / 2;
+        // A scratch in the recorded area can fail just like a blank sector.
+        // Confirm a miss nearby and beyond a short damaged run. The partition
+        // length is a u32, so this costs at most 1 + 3 * 32 probes.
+        let probes = [mid, mid + 1, mid + u64::from(MAX_BAD_SECTORS)];
+        if let Some(lba) = probes.into_iter().find(|&lba| lba < end && readable(lba)) {
+            low = lba + 1;
+        } else {
+            end = mid;
+        }
+    }
+    end
+}
+
 impl UdfFs {
     // Detection and opening must try the same anchors. A damaged primary
     // still identifies a UDF volume, but accept a backup only if its location,
@@ -489,14 +508,7 @@ impl UdfFs {
     fn load_vat(&mut self, physical_ref: u16) -> Result<(), String> {
         let mut end = self.read_limit.min(self.partition_start + self.partition_blocks);
         if self.track.sector_count == 0 {
-            // A CD-R partition can describe the entire blank medium. If the
-            // drive has no size, find the end of its readable prefix using
-            // at most 32 probes, then apply the normal bounded VAT search.
-            let mut low = self.partition_start;
-            while low < end {
-                let mid = low + (end - low) / 2;
-                if self.phys(mid).is_ok() { low = mid + 1; } else { end = mid; }
-            }
+            end = recorded_end(self.partition_start, end, |sector| self.phys(sector).is_ok());
         }
         for lba in (end.saturating_sub(256).max(self.partition_start)..end).rev() {
             let Ok(fe) = self.phys(lba) else { continue };
@@ -1008,6 +1020,23 @@ mod tests {
         block[12..16].copy_from_slice(&location.to_le_bytes());
         block[4] = 0;
         block[4] = block[..16].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+    }
+
+    #[test]
+    fn one_unreadable_sector_does_not_hide_a_later_vat() {
+        for (capacity, bad_sector) in [(1800, 1035), (3000, 1635), (3000, 1798)] {
+            let end = recorded_end(270, capacity, |lba| {
+                assert!((270..capacity).contains(&lba));
+                lba < 1800 && lba != bad_sector
+            });
+            assert_eq!(end, 1800);
+        }
+        let mut reads = 0;
+        assert_eq!(recorded_end(270, 270 + u64::from(u32::MAX), |_| {
+            reads += 1;
+            false
+        }), 270);
+        assert!(reads <= 100);
     }
 
     #[test]
