@@ -43,6 +43,23 @@ impl SparingTable {
     }
 }
 
+// UDF 2.60 §2.2.13. The two metadata files can have different allocation
+// chains. Their block numbers agree within the files, not on the medium.
+#[derive(Default)]
+struct MetadataFile {
+    // Exclusive end in the file, start in the backing partition (None for a hole).
+    runs: Vec<(u64, Option<u64>)>,
+}
+
+impl MetadataFile {
+    fn block(&self, lbn: u64) -> Option<u64> {
+        let i = self.runs.partition_point(|&(end, _)| end <= lbn);
+        let (_, start) = *self.runs.get(i)?;
+        let offset = if i == 0 { 0 } else { self.runs[i - 1].0 };
+        Some(start? + (lbn - offset))
+    }
+}
+
 pub struct UdfFs {
     file: File,
     track: DataTrack,
@@ -53,9 +70,8 @@ pub struct UdfFs {
     pub udf_version: String,
     root_icb_lbn: u32,
     root_icb_part_ref: u16,
-    // Metadata partition (UDF 2.50+): meta_lbn_offset is the starting physical LBN
-    // of the metadata file data. meta_logical(x) = phys(partition_start + meta_lbn_offset + x).
-    meta_lbn_offset: u64,
+    metadata: MetadataFile,
+    mirror: MetadataFile,
     meta_part_ref: u16, // u16::MAX = no metadata partition
     // Virtual Allocation Table (UDF 1.50 and later): vat[virtual_lbn] = physical_lbn in partition.
     vat: Vec<u32>,
@@ -287,7 +303,8 @@ impl UdfFs {
                 udf_version: "UDF".into(),
                 root_icb_lbn: 0,
                 root_icb_part_ref: 0,
-                meta_lbn_offset: 0,
+                metadata: MetadataFile::default(),
+                mirror: MetadataFile::default(),
                 meta_part_ref: u16::MAX,
                 vat: Vec::new(),
                 vat_part_ref: u16::MAX,
@@ -295,7 +312,7 @@ impl UdfFs {
             };
             let result = fs.init(&anchor).and_then(|()| {
                 if lba != 256 {
-                    let root = fs.read_sector_for_part(fs.root_icb_lbn.into(), fs.root_icb_part_ref)?;
+                    let root = fs.read_descriptor(fs.root_icb_lbn.into(), fs.root_icb_part_ref, TAG_FILE_ENTRY)?;
                     if !matches!(tag_id(&root), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) {
                         return Err("UDF: backup anchor has no root file entry".into());
                     }
@@ -331,6 +348,55 @@ impl UdfFs {
         self.logical(lbn)
     }
 
+    fn is_metadata(&self, part_ref: u16) -> bool {
+        self.meta_part_ref != u16::MAX && part_ref == self.meta_part_ref
+    }
+
+    // Check the expected descriptor and its logical address before accepting
+    // either copy. A readable sector can contain stale or silently damaged data.
+    fn valid_descriptor(sec: &[u8; 2048], lbn: u64, expected: u16) -> bool {
+        let tag = tag_id(sec);
+        if u64::from(le32(sec, 12)) != lbn
+            || !(tag == expected || (expected == TAG_FILE_ENTRY && tag == TAG_EXT_FILE_ENTRY))
+        {
+            return false;
+        }
+        let size = match tag {
+            TAG_FSD => 512,
+            TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY => {
+                let (_, _, ea, ad, base) = Self::fe_layout(sec);
+                base.saturating_add(le32(sec, ea) as usize).saturating_add(le32(sec, ad) as usize)
+            }
+            TAG_ALLOC_EXTENT => {
+                // UDF §2.3.11 allows the CRC to cover the header alone.
+                if descriptor_valid(sec, ALLOC_EXTENT_HEADER) { return true; }
+                ALLOC_EXTENT_HEADER.saturating_add(le32(sec, 20) as usize)
+            }
+            _ => return false,
+        };
+        descriptor_valid(sec, size)
+    }
+
+    fn read_metadata(&mut self, lbn: u64, expected: Option<u16>) -> Result<[u8; 2048], String> {
+        let primary = self.metadata.block(lbn);
+        let mirror = self.mirror.block(lbn).filter(|&block| Some(block) != primary);
+        for block in [primary, mirror].into_iter().flatten() {
+            if let Ok(sec) = self.metadata_sector(block) {
+                if expected.is_none_or(|tag| Self::valid_descriptor(&sec, lbn, tag)) {
+                    return Ok(sec);
+                }
+            }
+        }
+        Err(format!("UDF: damaged or unmapped metadata block {lbn}"))
+    }
+
+    fn read_descriptor(&mut self, lbn: u64, part_ref: u16, expected: u16) -> Result<[u8; 2048], String> {
+        if self.is_metadata(part_ref) {
+            return self.read_metadata(lbn, Some(expected));
+        }
+        self.read_sector_for_part(lbn, part_ref)
+    }
+
     fn read_sector_for_part(&mut self, lbn: u64, part_ref: u16) -> Result<[u8; 2048], String> {
         if self.vat_part_ref != u16::MAX && part_ref == self.vat_part_ref {
             let physical = self.vat.get(lbn as usize).copied()
@@ -338,8 +404,8 @@ impl UdfFs {
                 .ok_or_else(|| format!("UDF: unmapped virtual block {lbn}"))?;
             return self.logical(u64::from(physical));
         }
-        if self.meta_part_ref != u16::MAX && part_ref == self.meta_part_ref {
-            return self.metadata_sector(self.meta_lbn_offset + lbn);
+        if self.is_metadata(part_ref) {
+            return self.read_metadata(lbn, None);
         }
         if let Some(table) = &self.sparing {
             if let Some(sector) = table.translate(part_ref, lbn) {
@@ -361,6 +427,52 @@ impl UdfFs {
         }
     }
 
+    // FIDs can cross a sector boundary and several can share one sector.
+    // Validate whole records, retaining good primary names even when another
+    // record in the same sector needs the mirror.
+    fn recover_directory(&mut self, data: &mut [u8], blocks: &[(usize, u64)]) {
+        fn fid_size(bytes: &[u8]) -> Option<usize> {
+            if bytes.len() < 38 || tag_id(bytes) != TAG_FID { return None; }
+            Some((38 + le16(bytes, 36) as usize + bytes[19] as usize).next_multiple_of(4))
+        }
+        fn valid(bytes: &[u8], lbn: u64) -> Option<usize> {
+            let size = fid_size(bytes)?;
+            (u64::from(le32(bytes, 12)) == lbn && descriptor_valid(bytes, size)).then_some(size)
+        }
+
+        let mut pos = 0;
+        let mut spare = Vec::new();
+        let mut cached = None;
+        while pos < data.len() {
+            let i = blocks.partition_point(|&(start, _)| start <= pos) - 1;
+            let (_, lbn) = blocks[i];
+            if let Some(size) = valid(&data[pos..], lbn) {
+                pos += size;
+                continue;
+            }
+            spare.clear();
+            for &(offset, block) in &blocks[i..] {
+                let Some(addr) = self.mirror.block(block) else { break };
+                if cached.as_ref().is_none_or(|&(prev, _)| prev != addr) {
+                    let Ok(sec) = self.metadata_sector(addr) else { break };
+                    cached = Some((addr, sec));
+                }
+                if let Some((_, sec)) = &cached {
+                    spare.extend_from_slice(&sec[pos.saturating_sub(offset)..]);
+                }
+                if spare.len() >= 38 && fid_size(&spare).is_none_or(|size| spare.len() >= size) {
+                    break;
+                }
+            }
+            let Some(size) = valid(&spare, lbn).filter(|&size| size <= data.len() - pos) else {
+                listing::damaged("UDF: damaged directory in metadata partition");
+                break;
+            };
+            data[pos..pos + size].copy_from_slice(&spare[..size]);
+            pos += size;
+        }
+    }
+
     // A directory's contents. Damage costs the sectors it covers, not the whole
     // folder: an unreadable sector is left zeroed and noted, and the entries
     // after it are found again by `parse_fids`.
@@ -374,11 +486,16 @@ impl UdfFs {
             listing::damaged(e);
         }
         let mut out = Vec::new();
+        let check_fids = extents.iter().all(|&(loc, _)| loc.is_some_and(|(_, part)| self.is_metadata(part)));
+        let mut blocks = Vec::new();
         let (mut readable, mut failed) = (false, 0);
         'extents: for (location, length) in extents {
             for block in 0..length.div_ceil(SECTOR_LOGICAL) {
                 let sector = match location {
-                    Some((lbn, part_ref)) => self.read_sector_for_part(lbn + block, part_ref),
+                    Some((lbn, part_ref)) => {
+                        if check_fids { blocks.push((out.len(), lbn + block)); }
+                        self.read_sector_for_part(lbn + block, part_ref)
+                    }
                     None => Ok([0; SECTOR_LOGICAL as usize]),
                 };
                 let count = (length - block * SECTOR_LOGICAL).min(SECTOR_LOGICAL) as usize;
@@ -402,6 +519,9 @@ impl UdfFs {
                     break 'extents;
                 }
             }
+        }
+        if !blocks.is_empty() {
+            self.recover_directory(&mut out, &blocks);
         }
         Ok(out)
     }
@@ -463,6 +583,7 @@ impl UdfFs {
             1 => 16,
             _ => return Err(format!("UDF: unsupported allocation descriptor format {alloc_type}")),
         };
+        let metadata_file = matches!(fe[27], 250 | 251);
         let mut continuation;
         let mut visited = HashSet::new();
         let mut remaining = info_len;
@@ -478,13 +599,19 @@ impl UdfFs {
             let ext_type = (len_raw >> 30) & 0x3;
             let extent_part_ref = if alloc_type == 0 { fe_part_ref } else { le16(descriptor, 8) };
             if ext_type == 3 {
+                if metadata_file && (lbn >= self.partition_blocks || visited.len() >= MAX_DESCRIPTOR_SECTORS as usize) {
+                    return Err("UDF: invalid metadata allocation chain".into());
+                }
                 if !(ALLOC_EXTENT_HEADER..=SECTOR_LOGICAL as usize).contains(&ext_len) {
                     return Err(format!("UDF: invalid allocation extent length {ext_len} at LBN {lbn}"));
                 }
                 if !visited.insert((extent_part_ref, lbn)) {
                     return Err(format!("UDF: allocation extent loop at LBN {lbn}"));
                 }
-                continuation = self.read_sector_for_part(lbn, extent_part_ref)?;
+                continuation = self.read_descriptor(lbn, extent_part_ref, TAG_ALLOC_EXTENT)?;
+                if metadata_file && !Self::valid_descriptor(&continuation, lbn, TAG_ALLOC_EXTENT) {
+                    return Err("UDF: damaged metadata allocation chain".into());
+                }
                 if tag_id(&continuation) != TAG_ALLOC_EXTENT {
                     return Err(format!("UDF: expected allocation extent descriptor at LBN {lbn}"));
                 }
@@ -493,7 +620,15 @@ impl UdfFs {
                     return Err(format!("UDF: allocation descriptors extend past the extent at LBN {lbn}"));
                 }
                 descriptors = &continuation[ALLOC_EXTENT_HEADER..ALLOC_EXTENT_HEADER + descriptor_bytes];
-            } else if ext_len > 0 {
+            } else {
+                // Metadata extents must describe whole blocks exactly. Never
+                // clip an oversized mapping to make a damaged copy look valid.
+                if metadata_file && (ext_type == 1 || ext_len == 0 || ext_len as u64 > remaining
+                    || !(ext_len as u64).is_multiple_of(SECTOR_LOGICAL))
+                {
+                    return Err("UDF: invalid metadata allocation descriptor".into());
+                }
+                if ext_len == 0 { continue; }
                 let length = (ext_len as u64).min(remaining);
                 let location = (ext_type == 0).then_some((lbn, extent_part_ref));
                 extents.push((location, length));
@@ -604,28 +739,61 @@ impl UdfFs {
         newest.map(|(_, table)| table).ok_or_else(|| "UDF: no valid sparing table found".into())
     }
 
-    fn load_metadata(&mut self, index: u16, icb: u32, fsd_lbn: u32) {
-        let Ok(fe) = self.metadata_sector(u64::from(icb)) else { return };
-        if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) { return; }
-        let (flags, size, ea, ad, base) = Self::fe_layout(&fe);
-        let ad_size = match flags & 7 {
-            0 => 8,
-            1 => 16,
-            _ => return,
-        };
-        let start = base + le32(&fe, ea) as usize;
-        if start + ad_size <= fe.len() && le32(&fe, ad) as usize >= ad_size {
-            self.meta_lbn_offset = u64::from(le32(&fe, start + 4));
-            self.meta_part_ref = index;
-        } else if size > 0 {
-            // Missing extent descriptor. Search for the file set in the
-            // backing partition, following replacements along the way.
-            for lbn in u64::from(fsd_lbn)..131072 {
-                if self.metadata_sector(lbn).is_ok_and(|sec| tag_id(&sec) == TAG_FSD) {
-                    self.meta_lbn_offset = lbn - u64::from(fsd_lbn);
-                    self.meta_part_ref = index;
-                    break;
-                }
+    fn metadata_file(&mut self, icb: u32, kind: u8, backing: u16) -> Option<MetadataFile> {
+        let location = u64::from(icb);
+        if location >= self.partition_blocks { return None; }
+        let fe = self.metadata_sector(location).ok()?;
+        let (flags, size, _, _, _) = Self::fe_layout(&fe);
+        if fe[27] != kind || !Self::valid_descriptor(&fe, location, TAG_FILE_ENTRY)
+            || flags & 7 != 0 || size == 0 || !size.is_multiple_of(SECTOR_LOGICAL)
+            || size / SECTOR_LOGICAL > self.partition_blocks
+        {
+            return None;
+        }
+        let mut extents = Vec::new();
+        self.alloc_extents(&fe, backing, &mut extents).ok()?;
+        let mut file = MetadataFile::default();
+        let mut end = 0;
+        for (start, len) in extents {
+            let blocks = len / SECTOR_LOGICAL;
+            let block = start.map(|(lbn, _)| lbn);
+            if block.is_some_and(|lbn| lbn + blocks > self.partition_blocks) { return None; }
+            end += blocks;
+            file.runs.push((end, block));
+        }
+        Some(file)
+    }
+
+    fn load_metadata(&mut self, index: u16, map: &[u8], backing: u16, fsd_lbn: u32) {
+        let icb = le32(map, 40);
+        let primary = self.metadata_file(icb, 250, backing);
+        // With the duplication flag clear, only the file entries are
+        // redundant. A valid mirror entry can still replace a lost primary.
+        if primary.is_none() || map[58] & 1 != 0 {
+            self.mirror = self.metadata_file(le32(map, 44), 251, backing).unwrap_or_default();
+        }
+        self.meta_part_ref = index;
+        if let Some(file) = primary {
+            self.metadata = file;
+            return;
+        }
+        if !self.mirror.runs.is_empty() || u64::from(icb) >= self.partition_blocks { return; }
+
+        // Preserve the old last resort for an entry missing its allocation
+        // descriptors, but never guess in preference to an actual mirror.
+        let Ok(fe) = self.metadata_sector(icb.into()) else { return };
+        let (_, size, _, ad, _) = Self::fe_layout(&fe);
+        if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY)
+            || fe[27] != 250 || size == 0 || le32(&fe, ad) != 0
+        {
+            return;
+        }
+        for lbn in u64::from(fsd_lbn)..131072.min(self.partition_blocks) {
+            if self.metadata_sector(lbn).is_ok_and(|sec| Self::valid_descriptor(&sec, fsd_lbn.into(), TAG_FSD)) {
+                let start = lbn - u64::from(fsd_lbn);
+                let blocks = size.div_ceil(SECTOR_LOGICAL).min(self.partition_blocks - start);
+                self.metadata.runs.push((blocks, Some(start)));
+                break;
             }
         }
     }
@@ -695,7 +863,7 @@ impl UdfFs {
                     let ident = &lvd[pm_off + 5..pm_off + 28];
 
                     if ident.starts_with(b"*UDF Metadata Partition") {
-                        metadata = Some((pm_idx, le32(lvd, pm_off + 40)));
+                        metadata = Some((pm_idx, &lvd[pm_off..pm_off + pm_len]));
                     } else if ident == b"*UDF Sparable Partition" {
                         self.sparing = Some(self.load_sparing(&lvd[pm_off..pm_off + pm_len], pm_idx)?);
                     } else if ident.starts_with(b"*UDF Virtual Partition") {
@@ -708,8 +876,10 @@ impl UdfFs {
             }
         }
 
-        if let Some((index, icb)) = metadata {
-            self.load_metadata(index, icb, fsd_lbn);
+        if let Some((index, map)) = metadata {
+            let backing = self.sparing.as_ref().map(|table| table.part_ref).or(physical_ref)
+                .ok_or("UDF: metadata has no backing partition")?;
+            self.load_metadata(index, map, backing, fsd_lbn);
         }
 
         // ── LVID version detection ────────────────────────────────────────────────
@@ -737,11 +907,11 @@ impl UdfFs {
         }
 
         // ── File Set Descriptor ───────────────────────────────────────────────────
-        let fsd_primary = self.read_sector_for_part(fsd_lbn as u64, fsd_part_ref)?;
+        let fsd_primary = self.read_descriptor(fsd_lbn as u64, fsd_part_ref, TAG_FSD)?;
         let fsd = if tag_id(&fsd_primary) == TAG_FSD {
             fsd_primary
         } else if fsd_lbn != 0 {
-            let fsd_lbn0 = self.read_sector_for_part(0, fsd_part_ref)?;
+            let fsd_lbn0 = self.read_descriptor(0, fsd_part_ref, TAG_FSD)?;
             if tag_id(&fsd_lbn0) == TAG_FSD {
                 fsd_lbn0
             } else {
@@ -758,7 +928,7 @@ impl UdfFs {
     }
 
     fn list_dir_at(&mut self, icb_lbn: u32, part_ref: u16) -> Result<Vec<DiscEntry>, String> {
-        let fe = self.read_sector_for_part(icb_lbn as u64, part_ref)?;
+        let fe = self.read_descriptor(icb_lbn as u64, part_ref, TAG_FILE_ENTRY)?;
         let tag = tag_id(&fe);
         if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
             return Err(format!("UDF: LBN {icb_lbn} has tag {tag}, expected file entry"));
@@ -794,7 +964,7 @@ impl UdfFs {
     }
 
     fn read_entry_info(&mut self, icb_lbn: u32, part_ref: u16) -> Result<(u64, String), String> {
-        let fe = self.read_sector_for_part(icb_lbn as u64, part_ref)?;
+        let fe = self.read_descriptor(icb_lbn as u64, part_ref, TAG_FILE_ENTRY)?;
         if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) {
             return Err("UDF: damaged file entry".into());
         }
@@ -815,7 +985,7 @@ impl UdfFs {
     }
 
     fn find_in_dir(&mut self, dir_lbn: u32, dir_part_ref: u16, name: &str) -> Result<(u32, u16), String> {
-        let fe = self.read_sector_for_part(dir_lbn as u64, dir_part_ref)?;
+        let fe = self.read_descriptor(dir_lbn as u64, dir_part_ref, TAG_FILE_ENTRY)?;
         let tag = tag_id(&fe);
         if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
             return Err(format!("UDF: '{name}' not found (not a directory)"));
@@ -888,7 +1058,7 @@ impl UdfFs {
 
     pub(crate) fn copy_file_to(&mut self, file_path: &str, dest: &mut dyn Write) -> Result<(), String> {
         let (lbn, part_ref) = self.resolve(file_path)?;
-        let fe = self.read_sector_for_part(lbn as u64, part_ref)?;
+        let fe = self.read_descriptor(lbn as u64, part_ref, TAG_FILE_ENTRY)?;
         let tag = tag_id(&fe);
         if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
             return Err(format!("UDF: '{file_path}' is not a file entry"));
@@ -1053,6 +1223,163 @@ mod tests {
         assert_eq!(fs.list_directory("/").unwrap()[0].name, "BIG.BIN");
     }
 
+    // Primary metadata occupies 2..6, the mirror is split over 7..9 and
+    // 11..13. The file itself lives in the physical partition at block 6.
+    fn mirrored(change: impl FnOnce(&mut [&mut [u8]])) -> (TempDir, std::path::PathBuf) {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let iso = temp.0.join("mirror.iso");
+        write_image(&iso, true, 4, &[descriptor(0, 4, 6)], &[]);
+        let mut image = std::fs::read(&iso).unwrap();
+        image.resize((PARTITION_START + 13) * BLOCK_SIZE, 0);
+        image[257 * BLOCK_SIZE + 192] = 13;
+        let lvd = &mut image[258 * BLOCK_SIZE..];
+        lvd[256] = 1;
+        lvd[264] = 70;
+        lvd[268] = 2;
+        lvd[440..448].copy_from_slice(&[1, 6, 1, 0, 0, 0, 2, 64]);
+        let map = &mut lvd[446..510];
+        map[5..28].copy_from_slice(b"*UDF Metadata Partition");
+        map[44] = 1;
+        map[58] = 1;
+
+        let part = &mut image[PARTITION_START * BLOCK_SIZE..];
+        part.copy_within(..3 * BLOCK_SIZE, 2 * BLOCK_SIZE);
+        part[..2 * BLOCK_SIZE].fill(0);
+        let mut b: Vec<_> = part.chunks_exact_mut(BLOCK_SIZE).collect();
+        for i in 0..2 {
+            let fe = &mut b[i];
+            fe[..2].copy_from_slice(&TAG_FILE_ENTRY.to_le_bytes());
+            fe[27] = 250 + i as u8;
+            fe[56..64].copy_from_slice(&8192u64.to_le_bytes());
+            let ads = if i == 0 {
+                vec![descriptor(0, 8192, 2)]
+            } else {
+                vec![descriptor(0, 4096, 7), descriptor(0, 4096, 11)]
+            };
+            fe[172] = write_descriptors(&mut fe[176..], false, &ads) as u8;
+            seal(fe, i as u32, 176 + ads.len() * 8);
+        }
+        b[2][408] = 1;
+        seal(b[2], 0, 512);
+        let fid = b[3][176..224].to_vec();
+        b[5][..48].copy_from_slice(&fid);
+        b[5][28] = 1;
+        seal(b[5], 3, 48);
+        b[3][27] = 4;
+        b[3][34] = 0;
+        b[3][172] = 8;
+        b[3][176..184].copy_from_slice(&descriptor(0, 48, 3)[..8]);
+        seal(b[3], 1, 184);
+        seal(b[4], 2, 232);
+        b[6].fill(0xa5);
+        part.copy_within(2 * BLOCK_SIZE..4 * BLOCK_SIZE, 7 * BLOCK_SIZE);
+        part.copy_within(4 * BLOCK_SIZE..6 * BLOCK_SIZE, 11 * BLOCK_SIZE);
+        change(&mut part.chunks_exact_mut(BLOCK_SIZE).collect::<Vec<_>>());
+        std::fs::write(&iso, image).unwrap();
+        (temp, iso)
+    }
+
+    #[test]
+    fn metadata_mirror_recovers_only_the_damaged_parts() {
+        for block in 0..6 {
+            let (temp, iso) = mirrored(|b| {
+                b[block].fill(0);
+                // The mirror alone cannot supply the whole tree either.
+                if block >= 2 { b[if block == 2 { 8 } else { 7 }].fill(0); }
+            });
+            assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false), "block {block}");
+            let out = temp.0.join("out");
+            extract(&iso, &out).unwrap();
+            assert_eq!(std::fs::read(out).unwrap(), [0xa5; 4]);
+        }
+    }
+
+    #[test]
+    fn metadata_mirror_checks_crc_location_and_primary_precedence() {
+        let (temp, iso) = mirrored(|b| {
+            b[4][56] = 1; // plausible file size, invalid CRC
+            b[5][39] = b'X'; // plausible name, invalid CRC
+            b[8].fill(0);
+        });
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+        let out = temp.0.join("out");
+        extract(&iso, &out).unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), [0xa5; 4]);
+
+        let (_temp, iso) = mirrored(|b| {
+            b[12][39] = b'X';
+            seal(b[12], 3, 48);
+        });
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+
+        let (_temp, iso) = mirrored(|b| {
+            b[4].fill(0);
+            seal(b[11], 1, 232); // intact descriptor for the wrong block
+        });
+        assert!(names(&iso).1);
+    }
+
+    #[test]
+    fn metadata_mirror_recovers_a_name_across_noncontiguous_blocks() {
+        // A long implementation-use field leaves only 32 bytes of the
+        // second FID in the first sector. The name is in the next extent.
+        let mut data = vec![0; 2016 + 48];
+        data[..2].copy_from_slice(&TAG_FID.to_le_bytes());
+        data[18] = 8;
+        data[36..38].copy_from_slice(&1978u16.to_le_bytes());
+        seal(&mut data, 1, 2016);
+        let (_temp, iso) = mirrored(|b| {
+            data[2016..].copy_from_slice(&b[5][..48]);
+            seal(&mut data[2016..], 1, 48);
+            b[8].copy_from_slice(&data[..BLOCK_SIZE]);
+            b[11][..16].copy_from_slice(&data[BLOCK_SIZE..]);
+        });
+        let mut fs = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
+        let mut damaged = data.clone();
+        damaged[BLOCK_SIZE..].fill(0);
+        let (_, damage) = listing::watch(|| {
+            fs.recover_directory(&mut damaged, &[(0, 1), (BLOCK_SIZE, 2)]);
+        });
+        assert_eq!(damage, None);
+        assert_eq!(damaged, data);
+    }
+
+    #[test]
+    fn metadata_mirror_follows_its_own_allocation_chain() {
+        let (_temp, iso) = mirrored(|b| {
+            b[0].fill(0);
+            b[1][184..192].copy_from_slice(&descriptor(3, 32, 9)[..8]);
+            seal(b[1], 1, 192);
+            b[9][..2].copy_from_slice(&TAG_ALLOC_EXTENT.to_le_bytes());
+            b[9][20] = 8;
+            b[9][24..32].copy_from_slice(&descriptor(0, 4096, 11)[..8]);
+            seal(b[9], 9, 32);
+        });
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+    }
+
+    #[test]
+    fn metadata_mirror_does_not_mask_unrecoverable_damage() {
+        for bad in [0, 1, 2, 3] {
+            let (_temp, iso) = mirrored(|b| {
+                b[0].fill(0);
+                match bad {
+                    0 => b[1][27] = 250,
+                    1 => b[1][180] = 13, // past the partition
+                    2 => b[1][176 + 3] = 0x80, // unallocated
+                    _ => b[1][185] = 0x20, // extends past the end of the metadata file
+                }
+                seal(b[1], 1, 192);
+            });
+            assert!(crate::open_udf_fs(&crate::raw_data_track(&iso)).is_err());
+        }
+        let (_temp, iso) = mirrored(|b| {
+            b[5].fill(0);
+            b[12].fill(0);
+        });
+        assert_eq!(names(&iso), (Vec::new(), true));
+    }
+
     #[test]
     fn metadata_entry_and_its_contents_follow_packet_replacements() {
         for meta in [0, 1] {
@@ -1084,10 +1411,15 @@ mod tests {
                 let packet = &mut image[160 * BLOCK_SIZE..];
                 packet[..2].copy_from_slice(&TAG_FILE_ENTRY.to_le_bytes());
                 packet[27] = 250;
+                packet[56..64].copy_from_slice(&6144u64.to_le_bytes());
                 packet[172] = 8;
                 packet[176..184].copy_from_slice(&descriptor(0, 6144, 1)[..8]);
                 packet[BLOCK_SIZE + 408] = meta;
                 packet[2 * BLOCK_SIZE + 176 + 28] = meta;
+                seal(packet, 0, 184);
+                seal(&mut packet[BLOCK_SIZE..], 0, 512);
+                seal(&mut packet[2 * BLOCK_SIZE..], 1, 224);
+                seal(&mut packet[3 * BLOCK_SIZE..], 2, 184);
             });
             assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
         }
