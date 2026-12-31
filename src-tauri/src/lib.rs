@@ -312,6 +312,18 @@ impl MultiTrackBinReader {
     }
 }
 
+// Zero-initialized CRC-16/CCITT. UDF stores it directly, subchannel Q inverts it.
+fn crc16_ccitt(bytes: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for byte in bytes {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
 #[derive(Clone)]
 struct DataTrack {
     bin_path: PathBuf,
@@ -404,7 +416,9 @@ fn iso_extra_filesystems(pvd: &[u8], mut read_lba: impl FnMut(u64) -> Option<[u8
     extra
 }
 
-fn detect_filesystems_in_bin(bin_path: &Path, track_offset: u64, user_data_offset: u64, stride: u64, lba_offset: u64, descramble: bool) -> Vec<String> {
+fn detect_filesystems_in_bin(track: &DataTrack) -> Vec<String> {
+    let bin_path = track.bin_path.as_path();
+    let DataTrack { track_offset, user_data_offset, stride, lba_offset, descramble, .. } = *track;
     if cdi_filesystem::is_cdi_disc(bin_path, track_offset, user_data_offset, lba_offset, descramble) {
         return vec!["CD-i".to_string()];
     }
@@ -439,13 +453,7 @@ fn detect_filesystems_in_bin(bin_path: &Path, track_offset: u64, user_data_offse
 
     // UDF-bridge discs (most video/data DVDs) carry both UDF and ISO 9660, so
     // record UDF but keep probing for ISO 9660 below rather than returning early.
-    if udf_filesystem::is_udf_disc(bin_path, track_offset, user_data_offset) {
-        let version = File::open(bin_path).ok()
-            .and_then(|f| udf_filesystem::UdfFs::new(f, track_offset, user_data_offset).ok())
-            .map(|u| u.udf_version.clone())
-            .unwrap_or_else(|| "UDF".to_string());
-        result.push(version);
-    }
+    result.extend(udf_filesystem::version(track));
 
     // Probe for ISO 9660 by verifying the PVD signature at LBA 16.
     // This runs even when HFS was found, to detect Mac/PC hybrid discs.
@@ -536,8 +544,9 @@ fn detect_filesystems_raw(path: &Path) -> Vec<String> {
     if fs::metadata(path).map(|meta| meta.len() == 0).unwrap_or(true) {
         return Vec::new();
     }
-    let user_data_offset = detect_raw_sector_offset(path).unwrap_or(0);
-    let sector_size = if user_data_offset > 0 { RAW_SECTOR_SIZE } else { 2048 };
+    let track = raw_data_track(path);
+    let user_data_offset = track.user_data_offset;
+    let sector_size = track.stride;
 
     if user_data_offset == 0 {
         if let Ok(file) = File::open(path) {
@@ -585,13 +594,7 @@ fn detect_filesystems_raw(path: &Path) -> Vec<String> {
 
     // UDF-bridge discs (most video/data DVDs) carry both UDF and ISO 9660, so
     // record UDF but keep probing for ISO 9660 below rather than returning early.
-    if udf_filesystem::is_udf_disc(path, 0, user_data_offset) {
-        let version = File::open(path).ok()
-            .and_then(|f| udf_filesystem::UdfFs::new(f, 0, user_data_offset).ok())
-            .map(|u| u.udf_version.clone())
-            .unwrap_or_else(|| "UDF".to_string());
-        result.push(version);
-    }
+    result.extend(udf_filesystem::version(&track));
 
     // Probe for ISO 9660 by verifying the PVD signature at LBA 16.
     // This runs even when HFS was found, to detect Mac/PC hybrid discs.
@@ -674,7 +677,7 @@ fn get_disc_filesystems(image_path: String) -> Result<Vec<String>, String> {
             else if lower.ends_with(".b5t") || lower.ends_with(".b6t") { parse_b5t_for_data_track(path) }
             else if lower.ends_with(".cif") { parse_cif_for_data_track(path) }
             else { parse_cdi_for_data_track(path) });
-        let mut found = detect_filesystems_in_bin(&track.bin_path, track.track_offset, track.user_data_offset, track.stride, track.lba_offset, track.descramble);
+        let mut found = detect_filesystems_in_bin(&track);
         if lower.ends_with(".cue") && found.iter().any(|f| f == "ISO 9660") { found.extend(session_volumes::names(path)); }
         Ok(found)
     } else if lower.ends_with(".chd") {
@@ -1077,9 +1080,8 @@ fn open_iso_fs_mdx(path: &Path) -> Result<ISO9660<MdxReader>, String> {
 }
 
 fn detect_filesystems_mdx(path: &Path) -> Vec<String> {
-    let (sector_size, user_data_offset) = mdx_sector_format(path);
-    if sector_size == 2352 {
-        return detect_filesystems_in_bin(path, MDX_DATA_OFFSET, user_data_offset, sector_size, 0, false);
+    if mdx_sector_format(path).0 == 2352 {
+        return detect_filesystems_in_bin(&parse_mdx_as_data_track(path));
     }
     // 2048-byte logical sectors — scan volume descriptors directly.
     let Ok(mut f) = File::open(path) else { return vec!["ISO 9660".to_string()] };
@@ -7425,8 +7427,12 @@ macro_rules! with_wbfs_gcm {
 // ── Tauri commands ────────────────────────────────────────────────────────────
 
 fn open_udf_fs(track: &DataTrack) -> Result<udf_filesystem::UdfFs, String> {
-    let bin = File::open(&track.bin_path).map_err(|e| format!("Cannot open: {e}"))?;
-    udf_filesystem::UdfFs::new(bin, track.track_offset, track.user_data_offset)
+    udf_filesystem::UdfFs::probe(track).ok_or("UDF: no usable volume anchor")?
+}
+
+fn selected_udf(track: &DataTrack, filesystem: &Option<String>) -> Option<Result<udf_filesystem::UdfFs, String>> {
+    if !fs_matches_udf(filesystem) { return None; }
+    udf_filesystem::UdfFs::probe(track)
 }
 
 fn open_hfs_fs(track: &DataTrack) -> Result<hfs_filesystem::HfsFs, String> {
@@ -8566,7 +8572,7 @@ fn parse_scram_for_data_track(path: &Path) -> DataTrack {
 
 fn detect_filesystems_scram(path: &Path) -> Vec<String> {
     let track = parse_scram_for_data_track(path);
-    detect_filesystems_in_bin(&track.bin_path, track.track_offset, track.user_data_offset, track.stride, track.lba_offset, track.descramble)
+    detect_filesystems_in_bin(&track)
 }
 
 fn detect_filesystems_redumper_dvd(path: &Path) -> Vec<String> {
@@ -9133,7 +9139,11 @@ fn parse_track(path: &str) -> Result<DataTrack, String> {
 // the detection order/conditions that list and extract both walk; view-selectors
 // (El Torito, Path Table) are handled by the callers since they differ (Path Table
 // is a list-only view), so the only shared difference is list vs extract.
-enum TrackFs { Cdi, Pce, ThreeDo, Xdvdfs, Gcm, Hfs, Udf, Iso }
+enum TrackFs {
+    Cdi, Pce, ThreeDo, Xdvdfs, Gcm, Hfs, Iso,
+    // Probing may have already followed backup descriptors and loaded a VAT.
+    Udf(Result<Box<udf_filesystem::UdfFs>, String>),
+}
 
 fn detect_track_fs(track: &DataTrack, filesystem: &Option<String>) -> TrackFs {
     if cdi_filesystem::is_cdi_disc(&track.bin_path, track.track_offset, track.user_data_offset, track.lba_offset, track.descramble) {
@@ -9154,8 +9164,8 @@ fn detect_track_fs(track: &DataTrack, filesystem: &Option<String>) -> TrackFs {
     if fs_matches(filesystem, "HFS") && hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
         return TrackFs::Hfs;
     }
-    if fs_matches_udf(filesystem) && udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-        return TrackFs::Udf;
+    if let Some(udf) = selected_udf(track, filesystem) {
+        return TrackFs::Udf(udf.map(Box::new));
     }
     TrackFs::Iso
 }
@@ -9251,7 +9261,7 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
                 TrackFs::Xdvdfs => open_xdvdfs_fs(&track)?.list_directory(&dir_path),
                 TrackFs::Gcm => open_gcm_fs(&track)?.list_directory(&dir_path),
                 TrackFs::Hfs => open_hfs_fs(&track)?.list_directory(&dir_path),
-                TrackFs::Udf => open_udf_fs(&track)?.list_directory(&dir_path),
+                TrackFs::Udf(udf) => udf?.list_directory(&dir_path),
                 TrackFs::Iso =>
                     collect_entries(&open_iso_image(path, &track)?, &dir_path, ns, show_resource_forks),
             }
@@ -9329,8 +9339,8 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
             open_pce_fs(&track)?.list_directory(&dir_path)
         } else if threedo_filesystem::is_threedo_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
             open_threedo_fs(&track)?.list_directory(&dir_path)
-        } else if fs_matches_udf(&filesystem) && udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-            open_udf_fs(&track)?.list_directory(&dir_path)
+        } else if let Some(udf) = selected_udf(&track, &filesystem) {
+            udf?.list_directory(&dir_path)
         } else if fs_matches(&filesystem, "HFS") && hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
             open_hfs_fs(&track)?.list_directory(&dir_path)
         } else {
@@ -9355,8 +9365,8 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
                 open_threedo_fs(&track)?.list_directory(&dir_path)
             } else if hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
                 open_hfs_fs(&track)?.list_directory(&dir_path)
-            } else if udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-                open_udf_fs(&track)?.list_directory(&dir_path)
+            } else if let Some(udf) = selected_udf(&track, &filesystem) {
+                udf?.list_directory(&dir_path)
             } else {
                 collect_entries(&open_iso_fs(&track)?, &dir_path, ns, show_resource_forks)
             }
@@ -9366,7 +9376,8 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
         }
     } else {
         let path_obj = Path::new(path);
-        let user_data_offset = detect_raw_sector_offset(path_obj).unwrap_or(0);
+        let track = raw_data_track(path_obj);
+        let user_data_offset = track.user_data_offset;
         if filesystem.as_deref() == Some("El Torito") {
             return el_torito_list(&raw_data_track(path_obj), &dir_path);
         }
@@ -9407,11 +9418,8 @@ fn list_disc_contents(image_path: String, dir_path: String, filesystem: Option<S
                 return gcm_filesystem::GcmFs::new(file, 0)?.list_directory(&dir_path);
             }
         }
-        if fs_matches_udf(&filesystem) && udf_filesystem::is_udf_disc(path_obj, 0, user_data_offset) {
-            let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            if let Ok(mut udf) = udf_filesystem::UdfFs::new(file, 0, user_data_offset) {
-                return udf.list_directory(&dir_path);
-            }
+        if let Some(udf) = selected_udf(&track, &filesystem) {
+            return udf?.list_directory(&dir_path);
         }
         if fs_matches(&filesystem, "HFS") && hfs_filesystem::is_hfs_disc(path_obj, 0, user_data_offset) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
@@ -9665,7 +9673,7 @@ fn scan_track_dates(
         TrackFs::Xdvdfs => open_xdvdfs_fs(track).map(|mut fs| scan_latest_entry(&mut fs, prefix, report)),
         TrackFs::Gcm => open_gcm_fs(track).map(|mut fs| scan_latest_entry(&mut fs, prefix, report)),
         TrackFs::Hfs => open_hfs_fs(track).map(|mut fs| scan_latest_entry(&mut fs, prefix, report)),
-        TrackFs::Udf => open_udf_fs(track).map(|mut fs| scan_latest_entry(&mut fs, prefix, report)),
+        TrackFs::Udf(udf) => udf.map(|mut fs| scan_latest_entry(&mut *fs, prefix, report)),
         TrackFs::Iso => open_iso_fs(track).map(|fs| {
             let ns = match filesystem.as_deref() {
                 Some("Joliet") => NameSpace::Joliet,
@@ -9939,8 +9947,8 @@ fn disc_volume_label(image_path: String, filesystem: Option<String>) -> String {
         Some(t) => match detect_track_fs(&t, &filesystem) {
             TrackFs::Cdi => open_cdi_fs(&t).map(|f| f.volume_id.clone()).unwrap_or_default(),
             TrackFs::Hfs => open_hfs_fs(&t).map(|f| f.volume_name.clone()).unwrap_or_default(),
-            TrackFs::Udf => {
-                let vol = open_udf_fs(&t).map(|f| f.volume_name.clone()).unwrap_or_default();
+            TrackFs::Udf(udf) => {
+                let vol = udf.map(|f| f.volume_name).unwrap_or_default();
                 // PS3 discs leave the UDF label generic or blank; the name a
                 // player would recognise is inside PARAM.SFO instead.
                 if vol.trim().is_empty() || vol.trim().eq_ignore_ascii_case("PS3VOLUME") {
@@ -10146,7 +10154,7 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
                 TrackFs::Xdvdfs => target.copy(&mut open_xdvdfs_fs(&track)?, &file_path),
                 TrackFs::Gcm => target.copy(&mut open_gcm_fs(&track)?, &file_path),
                 TrackFs::Hfs => target.copy(&mut open_hfs_fs(&track)?, &file_path),
-                TrackFs::Udf => target.copy(&mut open_udf_fs(&track)?, &file_path),
+                TrackFs::Udf(udf) => target.copy(&mut *udf?, &file_path),
                 TrackFs::Iso =>
                     target.iso(&open_iso_image(path, &track)?, &file_path, ns),
             }
@@ -10219,8 +10227,8 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
             target.copy(&mut open_pce_fs(&track)?, &file_path)
         } else if threedo_filesystem::is_threedo_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
             target.copy(&mut open_threedo_fs(&track)?, &file_path)
-        } else if udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-            target.copy(&mut open_udf_fs(&track)?, &file_path)
+        } else if let Some(udf) = selected_udf(&track, &filesystem) {
+            target.copy(&mut udf?, &file_path)
         } else if hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
             target.copy(&mut open_hfs_fs(&track)?, &file_path)
         } else {
@@ -10244,8 +10252,8 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
                 target.copy(&mut open_threedo_fs(&track)?, &file_path)
             } else if hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
                 target.copy(&mut open_hfs_fs(&track)?, &file_path)
-            } else if udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-                target.copy(&mut open_udf_fs(&track)?, &file_path)
+            } else if let Some(udf) = selected_udf(&track, &filesystem) {
+                target.copy(&mut udf?, &file_path)
             } else {
                 target.iso(&open_iso_fs(&track)?, &file_path, ns)
             }
@@ -10254,7 +10262,8 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
         }
     } else {
         let path_obj = Path::new(path);
-        let user_data_offset = detect_raw_sector_offset(path_obj).unwrap_or(0);
+        let track = raw_data_track(path_obj);
+        let user_data_offset = track.user_data_offset;
         if filesystem.as_deref() == Some("El Torito") {
             return target.el_torito(&raw_data_track(path_obj), &file_path);
         }
@@ -10292,11 +10301,8 @@ fn dispatch_single_file(image_path: String, file_path: String, filesystem: Optio
                 return target.copy(&mut gcm_filesystem::GcmFs::new(file, 0)?, &file_path);
             }
         }
-        if fs_matches_udf(&filesystem) && udf_filesystem::is_udf_disc(path_obj, 0, user_data_offset) {
-            let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            if let Ok(mut udf) = udf_filesystem::UdfFs::new(file, 0, user_data_offset) {
-                return target.copy(&mut udf, &file_path);
-            }
+        if let Some(udf) = selected_udf(&track, &filesystem) {
+            return target.copy(&mut udf?, &file_path);
         }
         if fs_matches(&filesystem, "HFS") && hfs_filesystem::is_hfs_disc(path_obj, 0, user_data_offset) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
@@ -10383,7 +10389,7 @@ fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Op
                 TrackFs::Xdvdfs => extract_tree!(job, open_xdvdfs_fs(&track)?, dir_path, &dest_path),
                 TrackFs::Gcm => extract_tree!(job, open_gcm_fs(&track)?, dir_path, &dest_path),
                 TrackFs::Hfs => extract_tree!(job, open_hfs_fs(&track)?, dir_path, &dest_path),
-                TrackFs::Udf => extract_tree!(job, open_udf_fs(&track)?, dir_path, &dest_path),
+                TrackFs::Udf(udf) => extract_tree!(job, *udf?, dir_path, &dest_path),
                 TrackFs::Iso =>
                     extract_tree!(job, IsoExtract { fs: &open_iso_image(path, &track)?, ns }, dir_path, &dest_path),
             }
@@ -10470,8 +10476,8 @@ fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Op
             extract_tree!(job, open_pce_fs(&track)?, dir_path, &dest_path)
         } else if threedo_filesystem::is_threedo_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
             extract_tree!(job, open_threedo_fs(&track)?, dir_path, &dest_path)
-        } else if udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-            extract_tree!(job, open_udf_fs(&track)?, dir_path, &dest_path)
+        } else if let Some(udf) = selected_udf(&track, &filesystem) {
+            extract_tree!(job, udf?, dir_path, &dest_path)
         } else if hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
             extract_tree!(job, open_hfs_fs(&track)?, dir_path, &dest_path)
         } else {
@@ -10495,8 +10501,8 @@ fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Op
                 extract_tree!(job, open_threedo_fs(&track)?, dir_path, &dest_path)
             } else if hfs_filesystem::is_hfs_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
                 extract_tree!(job, open_hfs_fs(&track)?, dir_path, &dest_path)
-            } else if udf_filesystem::is_udf_disc(&track.bin_path, track.track_offset, track.user_data_offset) {
-                extract_tree!(job, open_udf_fs(&track)?, dir_path, &dest_path)
+            } else if let Some(udf) = selected_udf(&track, &filesystem) {
+                extract_tree!(job, udf?, dir_path, &dest_path)
             } else {
                 extract_tree!(job, IsoExtract { fs: &open_iso_fs(&track)?, ns }, dir_path, &dest_path)
             }
@@ -10505,7 +10511,8 @@ fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Op
         }
     } else {
         let path_obj = Path::new(path);
-        let user_data_offset = detect_raw_sector_offset(path_obj).unwrap_or(0);
+        let track = raw_data_track(path_obj);
+        let user_data_offset = track.user_data_offset;
         if filesystem.as_deref() == Some("El Torito") {
             return el_torito_extract_dir(&raw_data_track(path_obj), &dest_path, job);
         }
@@ -10546,11 +10553,8 @@ fn extract_directory(path: &str, dir_path: &str, dest_path: &str, filesystem: Op
                 return extract_tree!(job, gcm_filesystem::GcmFs::new(file, 0)?, dir_path, &dest_path);
             }
         }
-        if fs_matches_udf(&filesystem) && udf_filesystem::is_udf_disc(path_obj, 0, user_data_offset) {
-            let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
-            if let Ok(udf) = udf_filesystem::UdfFs::new(file, 0, user_data_offset) {
-                return extract_tree!(job, udf, dir_path, &dest_path);
-            }
+        if let Some(udf) = selected_udf(&track, &filesystem) {
+            return extract_tree!(job, udf?, dir_path, &dest_path);
         }
         if fs_matches(&filesystem, "HFS") && hfs_filesystem::is_hfs_disc(path_obj, 0, user_data_offset) {
             let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;

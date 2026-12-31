@@ -72,12 +72,7 @@ fn header_lba(bytes: &[u8]) -> Option<i64> {
 
 // Q uses complemented CRC-16/CCITT, initial value 0 (MMC READ CD sub-Q).
 fn crc16(bytes: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for byte in bytes {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 { crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 }; }
-    }
-    !crc
+    !crate::crc16_ccitt(bytes)
 }
 
 fn decode(q: Vec<Option<u8>>, channels: Option<Vec<Vec<u8>>>, expected: Option<i64>) -> Record {

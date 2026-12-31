@@ -1,11 +1,9 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use crate::{listing, DiscEntry};
+use crate::{listing, DataTrack, DiscEntry};
 use iso9660::{DirectoryEntry, ISO9660};
 
-const SECTOR_RAW: u64 = 2352;
 const SECTOR_LOGICAL: u64 = 2048;
 
 const TAG_AVDP: u16 = 2;
@@ -29,10 +27,25 @@ const MAX_DESCRIPTOR_SECTORS: u64 = 1024;
 
 type Extent = (Option<(u64, u16)>, u64);
 
+// UDF 1.50 §2.2.11: the original packet is partition-relative but
+// its replacement is an absolute disc address.
+struct SparingTable {
+    part_ref: u16,
+    packet: u64,
+    replacements: std::collections::HashMap<u64, u64>,
+}
+
+impl SparingTable {
+    fn translate(&self, part_ref: u16, lbn: u64) -> Option<u64> {
+        if part_ref != self.part_ref { return None; }
+        let offset = lbn % self.packet;
+        self.replacements.get(&(lbn - offset)).map(|start| start + offset)
+    }
+}
+
 pub struct UdfFs {
     file: File,
-    track_offset: u64,
-    user_data_offset: u64,
+    track: DataTrack,
     partition_start: u64,
     partition_blocks: u64,
     pub volume_name: String,
@@ -43,26 +56,23 @@ pub struct UdfFs {
     // of the metadata file data. meta_logical(x) = phys(partition_start + meta_lbn_offset + x).
     meta_lbn_offset: u64,
     meta_part_ref: u16, // u16::MAX = no metadata partition
-    // Virtual Allocation Table (UDF 1.x on CD-R): vat[virtual_lbn] = physical_lbn in partition.
+    // Virtual Allocation Table (UDF 1.50 and later): vat[virtual_lbn] = physical_lbn in partition.
     vat: Vec<u32>,
     vat_part_ref: u16, // u16::MAX = no VAT
+    sparing: Option<SparingTable>,
 }
 
-fn sector_size(user_data_offset: u64) -> u64 {
-    if user_data_offset == 0 { SECTOR_LOGICAL } else { SECTOR_RAW }
+fn tag_valid(block: &[u8]) -> bool {
+    let checksum = block[..16].iter().enumerate()
+        .filter(|&(i, _)| i != 4)
+        .fold(0u8, |sum, (_, &b)| sum.wrapping_add(b));
+    checksum == block[4]
 }
 
-fn read_physical_sector(
-    file: &mut File,
-    track_offset: u64,
-    user_data_offset: u64,
-    lba: u64,
-) -> Result<[u8; 2048], String> {
-    let pos = track_offset + lba * sector_size(user_data_offset) + user_data_offset;
-    file.seek(SeekFrom::Start(pos)).map_err(|e| format!("UDF seek: {e}"))?;
-    let mut buf = [0u8; 2048];
-    file.read_exact(&mut buf).map_err(|e| format!("UDF read: {e}"))?;
-    Ok(buf)
+fn descriptor_valid(block: &[u8], size: usize) -> bool {
+    let end = 16 + usize::from(le16(block, 10));
+    end == size && end <= block.len() && tag_valid(block)
+        && crate::crc16_ccitt(&block[16..end]) == le16(block, 8)
 }
 
 fn tag_id(s: &[u8]) -> u16 {
@@ -80,10 +90,7 @@ fn alloc_extent_tag_at(file: &File, offset: u64) -> bool {
         f.read_exact(&mut tag)
     });
     if read.is_err() { return true; }
-    let checksum = tag.iter().enumerate()
-        .filter(|&(i, _)| i != 4)
-        .fold(0u8, |sum, (_, &b)| sum.wrapping_add(b));
-    tag_id(&tag) == TAG_ALLOC_EXTENT && checksum == tag[4]
+    tag_id(&tag) == TAG_ALLOC_EXTENT && tag_valid(&tag)
 }
 
 fn le16(b: &[u8], o: usize) -> u16 {
@@ -133,22 +140,11 @@ fn format_udf_version(rev: u16) -> String {
     format!("UDF {}.{:02}", major, minor)
 }
 
-pub fn is_udf_disc(path: &Path, track_offset: u64, user_data_offset: u64) -> bool {
-    let Ok(mut f) = File::open(path) else { return false };
-    let pos = track_offset + 256 * sector_size(user_data_offset) + user_data_offset;
-    if f.seek(SeekFrom::Start(pos)).is_err() { return false }
-    let mut tag = [0u8; 16];
-    if f.read_exact(&mut tag).is_err() { return false }
-    // Tag Identifier must be 2 (AVDP).
-    if u16::from_le_bytes([tag[0], tag[1]]) != TAG_AVDP { return false; }
-    // Tag Checksum: sum of all tag bytes except byte 4, mod 256, must equal byte 4.
-    // This is a strong discriminator (1-in-256 false-positive rate) without relying
-    // on the Tag Location field, which some BD-ROM/PS4 implementations write differently.
-    let checksum: u8 = tag.iter().enumerate()
-        .filter(|&(i, _)| i != 4)
-        .map(|(_, &b)| b)
-        .fold(0u8, |acc, b| acc.wrapping_add(b));
-    checksum == tag[4]
+pub(super) fn version(track: &DataTrack) -> Option<String> {
+    UdfFs::probe(track).map(|result| match result {
+        Ok(fs) => fs.udf_version,
+        Err(_) => "UDF".into(),
+    })
 }
 
 // One entry of a directory.
@@ -208,76 +204,101 @@ fn parse_fids(data: &[u8]) -> (Vec<Fid>, bool) {
 }
 
 impl UdfFs {
-    pub fn new(file: File, track_offset: u64, user_data_offset: u64) -> Result<Self, String> {
-        let mut udf = UdfFs {
-            file,
-            track_offset,
-            user_data_offset,
-            partition_start: 0,
-            partition_blocks: 0,
-            volume_name: String::new(),
-            udf_version: "UDF".to_string(),
-            root_icb_lbn: 0,
-            root_icb_part_ref: 0,
-            meta_lbn_offset: 0,
-            meta_part_ref: u16::MAX,
-            vat: Vec::new(),
-            vat_part_ref: u16::MAX,
-        };
-        udf.init()?;
-        Ok(udf)
+    // Detection and opening must try the same anchors. A damaged primary
+    // still identifies a UDF volume, but accept a backup only if its location,
+    // checksum, CRC and descriptor chain agree. AVDP 512 is a last resort for
+    // an open sequential session (UDF 2.60 §6.11.2).
+    pub(super) fn probe(track: &DataTrack) -> Option<Result<Self, String>> {
+        let mut file = File::open(&track.bin_path).ok()?;
+        if track.user_data_offset.checked_add(SECTOR_LOGICAL)? > track.stride
+            || (track.descramble && track.user_data_offset + SECTOR_LOGICAL > crate::RAW_SECTOR_SIZE)
+        {
+            return None;
+        }
+        let mut track = track.clone();
+        let available = file.metadata().ok()?.len().checked_sub(track.track_offset)?
+            .checked_div(track.stride)?;
+        if track.sector_count == 0 || track.sector_count > available {
+            track.sector_count = available;
+        }
+        // The UDF reader uses track-relative sectors, even in a raw BIN.
+        track.lba_offset = 0;
+        let last = track.sector_count.checked_sub(1)?;
+        let mut primary = None;
+        let mut have_anchor = false;
+        let anchors = [Some(256), last.checked_sub(256), Some(last), Some(512)];
+        for (index, lba) in anchors.into_iter().enumerate() {
+            let Some(lba) = lba else { continue };
+            if lba > last || (index == 3 && have_anchor) { continue; }
+            let Some(anchor) = crate::read_track_logical(&mut file, &track, lba) else { continue };
+            if tag_id(&anchor) != TAG_AVDP || !tag_valid(&anchor) { continue; }
+            // Some PS2 mastering tools include the padding through the end
+            // of the sector in the CRC, instead of stopping at byte 512.
+            let valid = descriptor_valid(&anchor, 512) || descriptor_valid(&anchor, anchor.len());
+            if lba != 256 && (!valid || u64::from(le32(&anchor, 12)) != lba) {
+                continue;
+            }
+            have_anchor |= valid;
+            // Keep the old tolerance for a nonstandard primary tag location
+            // or CRC, but prefer a sound backup over a damaged primary.
+            let mut fs = Self {
+                file: file.try_clone().ok()?,
+                track: track.clone(),
+                partition_start: 0,
+                partition_blocks: 0,
+                volume_name: String::new(),
+                udf_version: "UDF".into(),
+                root_icb_lbn: 0,
+                root_icb_part_ref: 0,
+                meta_lbn_offset: 0,
+                meta_part_ref: u16::MAX,
+                vat: Vec::new(),
+                vat_part_ref: u16::MAX,
+                sparing: None,
+            };
+            let result = fs.init(&anchor).and_then(|()| {
+                if lba != 256 {
+                    let root = fs.read_sector_for_part(fs.root_icb_lbn.into(), fs.root_icb_part_ref)?;
+                    if !matches!(tag_id(&root), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) {
+                        return Err("UDF: backup anchor has no root file entry".into());
+                    }
+                }
+                Ok(fs)
+            });
+            if valid && result.is_ok() { return Some(result); }
+            if lba == 256 { primary = Some(result); }
+        }
+        primary
     }
 
     fn phys(&mut self, lba: u64) -> Result<[u8; 2048], String> {
-        read_physical_sector(&mut self.file, self.track_offset, self.user_data_offset, lba)
+        if lba >= self.track.sector_count {
+            return Err(format!("UDF: sector {lba} outside track"));
+        }
+        crate::read_track_logical(&mut self.file, &self.track, lba)
+            .ok_or_else(|| format!("UDF: cannot read sector {lba}"))
     }
 
-    // Physical-partition-relative read.
     fn logical(&mut self, lbn: u64) -> Result<[u8; 2048], String> {
-        read_physical_sector(&mut self.file, self.track_offset, self.user_data_offset,
-            self.partition_start + lbn)
+        self.phys(self.partition_start + lbn)
     }
 
-    // Metadata-partition-relative read.
-    fn meta_logical(&mut self, lbn: u64) -> Result<[u8; 2048], String> {
-        read_physical_sector(&mut self.file, self.track_offset, self.user_data_offset,
-            self.partition_start + self.meta_lbn_offset + lbn)
-    }
-
-    // Virtual-partition read: translate virtual LBN through VAT, then read physical partition.
-    fn virtual_logical(&mut self, virtual_lbn: u64) -> Result<[u8; 2048], String> {
-        let phys_lbn = if (virtual_lbn as usize) < self.vat.len() {
-            self.vat[virtual_lbn as usize] as u64
-        } else {
-            virtual_lbn
-        };
-        self.logical(phys_lbn)
-    }
-
-    // Dispatch a sector read based on partition reference number.
     fn read_sector_for_part(&mut self, lbn: u64, part_ref: u16) -> Result<[u8; 2048], String> {
-        if !self.vat.is_empty() && part_ref == self.vat_part_ref {
-            self.virtual_logical(lbn)
-        } else if self.meta_part_ref != u16::MAX && part_ref == self.meta_part_ref {
-            self.meta_logical(lbn)
-        } else {
-            self.logical(lbn)
+        if self.vat_part_ref != u16::MAX && part_ref == self.vat_part_ref {
+            let physical = self.vat.get(lbn as usize).copied()
+                .filter(|&block| block != u32::MAX && u64::from(block) < self.partition_blocks)
+                .ok_or_else(|| format!("UDF: unmapped virtual block {lbn}"))?;
+            return self.logical(u64::from(physical));
         }
-    }
-
-    // Read `length` bytes from contiguous sectors in the physical partition.
-    fn logical_bytes(&mut self, start_lbn: u64, length: u64) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        let mut rem = length;
-        let mut lbn = start_lbn;
-        while rem > 0 {
-            let sec = self.logical(lbn)?;
-            let n = rem.min(2048) as usize;
-            out.extend_from_slice(&sec[..n]);
-            rem -= n as u64;
-            lbn += 1;
+        if self.meta_part_ref != u16::MAX && part_ref == self.meta_part_ref {
+            return self.logical(self.meta_lbn_offset + lbn);
         }
-        Ok(out)
+        if let Some(table) = &self.sparing {
+            if let Some(sector) = table.translate(part_ref, lbn) {
+                return self.phys(sector);
+            }
+        }
+        self.logical(lbn)
     }
 
     // Returns (icb_flags, info_len, l_ea_offset, l_ad_offset, alloc_base)
@@ -343,35 +364,6 @@ impl UdfFs {
         let start = alloc_base + le32(fe, l_ea_off) as usize;
         fe.get(start..(start + le32(fe, l_ad_off) as usize).min(2048))
             .ok_or_else(|| "UDF: embedded data starts past the file entry".to_string())
-    }
-
-    // Read a file through the physical partition only. Used to load the VAT,
-    // before VAT translation is available.
-    fn read_alloc_bytes_logical(&mut self, fe: &[u8; 2048]) -> Result<Vec<u8>, String> {
-        let (icb_flags, info_len, l_ea_off, l_ad_off, alloc_base) = Self::fe_layout(fe);
-        let alloc_type = icb_flags & 0x0007;
-        if alloc_type == 3 { return Ok(Self::embedded(fe)?.to_vec()); }
-        let l_ad = le32(fe, l_ad_off) as usize;
-        let ad_start = alloc_base + le32(fe, l_ea_off) as usize;
-
-        let ad_size: usize = if alloc_type == 0 { 8 } else { 16 };
-        let mut out = Vec::new();
-        let mut off = ad_start;
-        let ad_end = (ad_start + l_ad).min(2048);
-
-        while off + ad_size <= ad_end && (out.len() as u64) < info_len {
-            let len_raw = le32(fe, off);
-            let ext_len = (len_raw & 0x3FFF_FFFF) as u64;
-            let ext_lbn = le32(fe, off + 4) as u64;
-            let ext_type = (len_raw >> 30) & 0x3;
-            if ext_type == 0 && ext_len > 0 {
-                let to_read = ext_len.min(info_len - out.len() as u64);
-                let data = self.logical_bytes(ext_lbn, to_read)?;
-                out.extend_from_slice(&data);
-            }
-            off += ad_size;
-        }
-        Ok(out)
     }
 
     // Stream a FE's file data to dest, dispatching sector reads by part_ref.
@@ -463,76 +455,105 @@ impl UdfFs {
         Ok(())
     }
 
-    // Scan backward from end of disc for a File Entry with file type 248 (VAT ICB).
-    // Returns the track-relative physical LBA if found.
-    fn find_vat_icb_lba(&mut self) -> Option<u64> {
-        let file_size = self.file.metadata().ok()?.len();
-        let ss = sector_size(self.user_data_offset);
-        if file_size <= self.track_offset { return None; }
-        let track_sectors = (file_size - self.track_offset) / ss;
-        let scan_start = track_sectors.saturating_sub(256);
-        for i in (scan_start..track_sectors).rev() {
-            if let Ok(sec) = read_physical_sector(&mut self.file, self.track_offset, self.user_data_offset, i) {
-                let t = tag_id(&sec);
-                // FileType is at ICBTag offset 11, which is FE offset 27.
-                if (t == TAG_FILE_ENTRY || t == TAG_EXT_FILE_ENTRY) && sec[27] == FILE_TYPE_VAT {
-                    return Some(i);
-                }
+    // UDF 1.50 §2.2.10 and UDF 2.60 §2.2.11. The file type distinguishes
+    // the layouts even when the integrity descriptor is absent or stale.
+    fn load_vat(&mut self, physical_ref: u16) -> Result<(), String> {
+        let end = self.track.sector_count.min(self.partition_start + self.partition_blocks);
+        for lba in (end.saturating_sub(256).max(self.partition_start)..end).rev() {
+            let Ok(fe) = self.phys(lba) else { continue };
+            if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY)
+                || !matches!(fe[27], 0 | FILE_TYPE_VAT)
+                || u64::from(le32(&fe, 12)) != lba - self.partition_start
+            {
+                continue;
             }
-        }
-        None
-    }
-
-    // use_header: true for UDF 2.01+ (VAT has L_HD/L_IU header), false for 1.02/1.50 (flat array).
-    fn load_vat(&mut self, use_header: bool) -> Result<(), String> {
-        let vat_lba = match self.find_vat_icb_lba() {
-            Some(lba) => lba,
-            None => return Ok(()),
-        };
-
-        let vat_fe = self.phys(vat_lba)?;
-        let t = tag_id(&vat_fe);
-        if t != TAG_FILE_ENTRY && t != TAG_EXT_FILE_ENTRY { return Ok(()); }
-
-        // VAT FE lives at a physical sector; its short_ad extents are partition-relative.
-        let vat_data = self.read_alloc_bytes_logical(&vat_fe)?;
-        if vat_data.len() < 4 { return Ok(()); }
-
-        if use_header {
-            // UDF 2.01+: VAT starts with L_HD (2) + L_IU (2) + header fields.
-            let l_hd = le16(&vat_data, 0) as usize;
-            if l_hd < 4 || l_hd > vat_data.len() { return Ok(()); }
-
-            let entry_count = (vat_data.len() - l_hd) / 4;
-            self.vat = (0..entry_count).map(|i| le32(&vat_data, l_hd + i * 4)).collect();
-
-            // LV identifier dstring at offset 4 (128 bytes); MinimumUDFReadRevision at 144.
-            if l_hd >= 132 {
-                let cs0_len = vat_data[4 + 127] as usize;
-                if cs0_len > 0 && cs0_len <= 127 {
-                    let name = cs0_to_string(&vat_data[4..4 + cs0_len]);
+            let (_, size, ea, ad, base) = Self::fe_layout(&fe);
+            let descriptor_size = base + le32(&fe, ea) as usize + le32(&fe, ad) as usize;
+            if !(40..=listing::MAX_BLOCK).contains(&size) || size % 4 != 0
+                || !descriptor_valid(&fe, descriptor_size)
+            {
+                continue;
+            }
+            // The VAT itself is physical. Reuse the ordinary file reader for
+            // embedded data, fragmented extents and allocation continuations.
+            let mut data = Vec::new();
+            if self.copy_alloc_to_file(&fe, physical_ref, &mut data).is_err() {
+                continue;
+            }
+            let entries = if fe[27] == 0 {
+                // Type zero alone also means "unspecified". Require the full
+                // 23-byte identifier, and exclude the EntityID and previous ICB.
+                let (entries, tail) = data.split_at(data.len() - 36);
+                if &tail[1..24] != b"*UDF Virtual Alloc Tbl\0" { continue; }
+                self.udf_version = "UDF 1.50".into();
+                entries
+            } else {
+                let header = usize::from(le16(&data, 0));
+                if header != 152 + usize::from(le16(&data, 2)) || header >= data.len()
+                    || header % 4 != 0
+                {
+                    continue;
+                }
+                let name_len = usize::from(data[131]);
+                if (1..=127).contains(&name_len) {
+                    let name = cs0_to_string(&data[4..4 + name_len]);
                     if !name.is_empty() { self.volume_name = name; }
                 }
-            }
-            if l_hd >= 146 {
-                let min_rev = le16(&vat_data, 144);
-                if min_rev != 0 { self.udf_version = format_udf_version(min_rev); }
-            }
-        } else {
-            // UDF 1.02/1.50: VAT is a flat sequence of Uint32 physical LBNs, no header.
-            let entry_count = vat_data.len() / 4;
-            self.vat = (0..entry_count).map(|i| le32(&vat_data, i * 4)).collect();
+                let revision = le16(&data, 144);
+                if revision != 0 { self.udf_version = format_udf_version(revision); }
+                &data[header..]
+            };
+            self.vat = entries.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+            return Ok(());
         }
-
-        Ok(())
+        Err("UDF: no valid virtual allocation table found".into())
     }
 
-    fn init(&mut self) -> Result<(), String> {
-        // Anchor Volume Descriptor Pointer is always at LBA 256.
-        let avdp = self.phys(256)?;
-        if tag_id(&avdp) != TAG_AVDP {
-            return Err("No UDF AVDP at LBA 256".to_string());
+    fn load_sparing(&mut self, map: &[u8], part_ref: u16) -> Result<SparingTable, String> {
+        let packet = u64::from(le16(map, 40));
+        let copies = map[42] as usize;
+        let size = le32(map, 44) as usize;
+        if packet == 0 || !(1..=4).contains(&copies) || !(56..=16 + u16::MAX as usize).contains(&size) {
+            return Err("UDF: invalid sparable partition map".into());
         }
+        let mut newest = None;
+        'copies: for i in 0..copies {
+            let start = le32(map, 48 + i * 4);
+            let mut data = Vec::new();
+            for block in 0..size.div_ceil(2048) {
+                let Ok(sector) = self.phys(u64::from(start) + block as u64) else { break };
+                data.extend_from_slice(&sector);
+            }
+            if data.len() < size || tag_id(&data) != 0 || le32(&data, 12) != start
+                || !data[17..40].starts_with(b"*UDF Sparing Table")
+            {
+                continue;
+            }
+            let end = 56 + usize::from(le16(&data, 48)) * 8;
+            let sequence = le32(&data, 52);
+            if end > size || !descriptor_valid(&data, end)
+                || newest.as_ref().is_some_and(|(seq, _)| *seq >= sequence)
+            {
+                continue;
+            }
+            let mut replacements = std::collections::HashMap::new();
+            for entry in data[56..end].as_chunks::<8>().0 {
+                let original = u64::from(le32(entry, 0));
+                if original < 0xffff_fff0 {
+                    let mapped = u64::from(le32(entry, 4));
+                    if !original.is_multiple_of(packet) || mapped + packet > self.track.sector_count
+                        || replacements.insert(original, mapped).is_some()
+                    {
+                        continue 'copies;
+                    }
+                }
+            }
+            newest = Some((sequence, SparingTable { part_ref, packet, replacements }));
+        }
+        newest.map(|(_, table)| table).ok_or_else(|| "UDF: no valid sparing table found".into())
+    }
+
+    fn init(&mut self, avdp: &[u8; 2048]) -> Result<(), String> {
         let mut part_start: Option<u64> = None;
         let mut fsd_lbn: Option<u32> = None;
         let mut fsd_part_ref: u16 = 0;
@@ -543,8 +564,8 @@ impl UdfFs {
         // The reserve sequence is a second copy, for when the main one is damaged.
         for extent in [16, 24] {
             if part_start.is_some() && fsd_lbn.is_some() { break; }
-            let vds_sectors = u64::from(le32(&avdp, extent)).div_ceil(2048).min(MAX_DESCRIPTOR_SECTORS);
-            let vds_lba = le32(&avdp, extent + 4) as u64;
+            let vds_sectors = u64::from(le32(avdp, extent)).div_ceil(2048).min(MAX_DESCRIPTOR_SECTORS);
+            let vds_lba = le32(avdp, extent + 4) as u64;
             for i in 0..vds_sectors {
                 let Ok(sec) = self.phys(vds_lba + i) else { continue };
                 match tag_id(&sec) {
@@ -577,7 +598,7 @@ impl UdfFs {
         let fsd_lbn = fsd_lbn.ok_or("UDF: no Logical Volume Descriptor found")?;
 
         // ── Partition Maps ────────────────────────────────────────────────────────
-        // Scan for Type 2 partition maps: "*UDF Metadata Partition" and "*UDF Virtual Partition".
+        let mut physical_ref = None;
         if let Some(ref lvd) = lvd_sec {
             let map_table_len = le32(lvd, 264) as usize;
             let num_pms = le32(lvd, 268) as usize;
@@ -588,12 +609,12 @@ impl UdfFs {
             while pm_off + 2 <= pm_area_end && (pm_idx as usize) < num_pms {
                 let pm_type = lvd[pm_off];
                 let pm_len = lvd[pm_off + 1] as usize;
-                if pm_len < 2 { break; }
+                if pm_len < 2 || pm_off + pm_len > pm_area_end { break; }
+                if pm_type == 1 { physical_ref = Some(pm_idx); }
 
-                if pm_type == 2 && pm_off + 36 <= pm_area_end {
+                if pm_type == 2 && pm_len >= 64 {
                     // EntityID identifier string starts at pm_off + 5 (after type(1)+len(1)+reserved(2)+flags(1))
-                    let id_end = (pm_off + 5 + 23).min(pm_area_end);
-                    let ident = &lvd[pm_off + 5..id_end];
+                    let ident = &lvd[pm_off + 5..pm_off + 28];
 
                     if ident.starts_with(b"*UDF Metadata Partition") {
                         // MetadataFileLocation is at pm_off + 40 (after type+len+reserved+EntityID+VSN+PN)
@@ -634,6 +655,8 @@ impl UdfFs {
                                 }
                             }
                         }
+                    } else if ident == b"*UDF Sparable Partition" {
+                        self.sparing = Some(self.load_sparing(&lvd[pm_off..pm_off + pm_len], pm_idx)?);
                     } else if ident.starts_with(b"*UDF Virtual Partition") {
                         self.vat_part_ref = pm_idx;
                     }
@@ -645,7 +668,7 @@ impl UdfFs {
         }
 
         // ── LVID version detection ────────────────────────────────────────────────
-        // Read LVID before loading VAT so we know which VAT format to expect.
+        // A VAT can supply a more recent revision than the integrity descriptor.
         if lvid_lba > 0 {
             if let Ok(lvid) = self.phys(lvid_lba) {
                 if tag_id(&lvid) == TAG_LVID {
@@ -664,15 +687,8 @@ impl UdfFs {
             }
         }
 
-        // ── Virtual Allocation Table ──────────────────────────────────────────────
-        // UDF 2.01+ VAT has a header (L_HD, LV identifier, revision).
-        // UDF 1.02/1.50 VAT is a flat Uint32 array with no header.
         if self.vat_part_ref != u16::MAX {
-            let use_header = !matches!(
-                self.udf_version.as_str(),
-                "UDF 1.02" | "UDF 1.50" | "UDF"
-            );
-            let _ = self.load_vat(use_header); // best-effort; proceed even without VAT
+            self.load_vat(physical_ref.ok_or("UDF: virtual partition has no physical map")?)?;
         }
 
         // ── File Set Descriptor ───────────────────────────────────────────────────
@@ -782,7 +798,8 @@ impl UdfFs {
     // at the same location and length. Ordinary sparse extents keep their
     // normal meaning, and either view can still expose files unique to it.
     fn oversized_bridge_extent(&self, path: &str, fe: &[u8; 2048], part_ref: u16) -> Option<(u64, u64)> {
-        if self.track_offset != 0 || self.user_data_offset != 0 || part_ref != 0
+        if self.track.track_offset != 0 || self.track.stride != SECTOR_LOGICAL || part_ref != 0
+            || self.sparing.is_some()
             || self.meta_part_ref != u16::MAX || self.vat_part_ref != u16::MAX || fe[27] != 5
         {
             return None;
@@ -850,6 +867,7 @@ mod tests {
     use super::*;
     use crate::audio_export::TempDir;
     use std::fs::OpenOptions;
+    use std::path::Path;
 
     const BLOCK_SIZE: usize = SECTOR_LOGICAL as usize;
     const PARTITION_START: usize = 270;
@@ -949,8 +967,186 @@ mod tests {
         (temp, iso)
     }
 
+    fn seal(block: &mut [u8], location: u32, size: usize) {
+        block[2] = 2;
+        let crc = crate::crc16_ccitt(&block[16..size]);
+        block[8..10].copy_from_slice(&crc.to_le_bytes());
+        block[10..12].copy_from_slice(&((size - 16) as u16).to_le_bytes());
+        block[12..16].copy_from_slice(&location.to_le_bytes());
+        block[4] = 0;
+        block[4] = block[..16].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+    }
+
+    #[test]
+    fn backup_anchors_restore_detection_and_extraction() {
+        for (lba, size) in [(799, 512), (799, BLOCK_SIZE), (799 - 256, 512), (512, 512)] {
+            let (temp, iso) = damaged(|_| {});
+            let mut image = std::fs::read(&iso).unwrap();
+            image.resize(800 * BLOCK_SIZE, 0);
+            image.copy_within(256 * BLOCK_SIZE..257 * BLOCK_SIZE, lba * BLOCK_SIZE);
+            seal(&mut image[lba * BLOCK_SIZE..], lba as u32, size);
+            image[256 * BLOCK_SIZE..257 * BLOCK_SIZE].fill(0);
+            std::fs::write(&iso, &image).unwrap();
+            assert_eq!(crate::detect_filesystems_raw(&iso), ["UDF"]);
+            let output = temp.0.join("output.bin");
+            extract(&iso, &output).unwrap();
+            assert_eq!(std::fs::read(output).unwrap(), [0xa5; 4]);
+
+            // Even a plausible tag and working pointers cannot authenticate a
+            // stale or damaged copy at the end of an unrelated track.
+            image[lba * BLOCK_SIZE + 33] ^= 1;
+            std::fs::write(&iso, &image).unwrap();
+            assert!(!crate::detect_filesystems_raw(&iso).iter().any(|s| s.starts_with("UDF")));
+        }
+    }
+
+    fn virtual_image(legacy: bool, embedded: bool, mapping: u32) -> (TempDir, std::path::PathBuf) {
+        damaged(|image| {
+            let lvd = &mut image[258 * BLOCK_SIZE..];
+            lvd[256] = 1;
+            lvd[264] = 70;
+            lvd[268] = 2;
+            lvd[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
+            lvd[446..448].copy_from_slice(&[2, 64]);
+            lvd[451..473].copy_from_slice(b"*UDF Virtual Partition");
+            let partition = &mut image[PARTITION_START * BLOCK_SIZE..];
+            partition[408] = 1;
+            partition[BLOCK_SIZE + 176 + 28] = 1;
+            // Virtual 0..2 hold the file set, root and file. Place the file
+            // entry at physical 3 and leave the data in the physical partition.
+            partition.copy_within(2 * BLOCK_SIZE..3 * BLOCK_SIZE, 3 * BLOCK_SIZE);
+            partition[2 * BLOCK_SIZE..3 * BLOCK_SIZE].fill(0);
+            let entry = &mut partition[3 * BLOCK_SIZE..];
+            entry[34] = 1;
+            entry[172] = 16;
+            let mut vat = Vec::new();
+            if !legacy {
+                vat.resize(152, 0);
+                vat[0] = 152;
+                vat[144..146].copy_from_slice(&0x0200u16.to_le_bytes());
+            }
+            for lbn in [0, 1, mapping] {
+                vat.extend_from_slice(&lbn.to_le_bytes());
+            }
+            if legacy {
+                vat.extend_from_slice(b"\0*UDF Virtual Alloc Tbl\0");
+                vat.extend_from_slice(&[0x50, 1, 4, 5, 0, 0, 0, 0]);
+                vat.extend_from_slice(&u32::MAX.to_le_bytes());
+            }
+            partition[4 * BLOCK_SIZE..4 * BLOCK_SIZE + vat.len()].copy_from_slice(&vat);
+            let fe = &mut partition[6 * BLOCK_SIZE..];
+            fe.fill(0);
+            fe[..2].copy_from_slice(&TAG_FILE_ENTRY.to_le_bytes());
+            fe[27] = if legacy { 0 } else { FILE_TYPE_VAT };
+            fe[56] = vat.len() as u8;
+            let data = if embedded {
+                fe[34] = 3;
+                vat
+            } else {
+                descriptor(0, vat.len() as u32, 4)[..8].to_vec()
+            };
+            fe[172] = data.len() as u8;
+            fe[176..176 + data.len()].copy_from_slice(&data);
+            seal(fe, 6, 176 + data.len());
+        })
+    }
+
+    #[test]
+    fn vat_version_comes_from_the_file_entry_even_without_integrity_metadata() {
+        for legacy in [true, false] {
+            for embedded in [true, false] {
+                let (temp, iso) = virtual_image(legacy, embedded, 3);
+                assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+                let udf = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
+                assert_eq!(udf.vat, [0, 1, 3]);
+                assert_eq!(udf.udf_version, if legacy { "UDF 1.50" } else { "UDF 2.00" });
+                let output = temp.0.join("output.bin");
+                extract(&iso, &output).unwrap();
+                assert_eq!(std::fs::read(output).unwrap(), [0xa5; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_blocks_never_fall_back_to_physical_addresses() {
+        for invalid in [u32::MAX, 7] {
+            let (_temp, iso) = virtual_image(true, true, invalid);
+            let mut udf = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
+            assert!(udf.read_sector_for_part(2, 1).is_err());
+            assert!(udf.read_sector_for_part(3, 1).is_err());
+            assert!(udf.read_sector_for_part(3, 0).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_unspecified_file_is_not_a_legacy_vat() {
+        let (_temp, iso) = virtual_image(true, true, 3);
+        let mut image = std::fs::read(&iso).unwrap();
+        let entry = &mut image[(PARTITION_START + 6) * BLOCK_SIZE..];
+        entry[176 + 12 + 1] ^= 1;
+        seal(entry, 6, 176 + 48);
+        std::fs::write(&iso, image).unwrap();
+        assert!(crate::open_udf_fs(&crate::raw_data_track(&iso)).is_err());
+    }
+
+    #[test]
+    fn backup_uses_the_last_sector_of_the_track_including_its_stride() {
+        let (temp, iso) = damaged(|_| {});
+        let mut image = std::fs::read(&iso).unwrap();
+        image.resize(300 * BLOCK_SIZE, 0);
+        image.copy_within(256 * BLOCK_SIZE..257 * BLOCK_SIZE, 299 * BLOCK_SIZE);
+        image[256 * BLOCK_SIZE..257 * BLOCK_SIZE].fill(0);
+        seal(&mut image[299 * BLOCK_SIZE..], 299, 512);
+        let mut raw = vec![0; 320 * 2448];
+        for (index, block) in image.chunks_exact(BLOCK_SIZE).enumerate() {
+            let offset = (index + 2) * 2448 + 16;
+            raw[offset..offset + BLOCK_SIZE].copy_from_slice(block);
+        }
+        let bin = temp.0.join("track.bin");
+        std::fs::write(&bin, raw).unwrap();
+        let mut track = DataTrack {
+            bin_path: bin, track_offset: 2 * 2448, user_data_offset: 16, stride: 2448,
+            lba_offset: 0, descramble: false, form2_edc_reserved: false, sector_count: 300,
+        };
+        assert_eq!(crate::detect_filesystems_in_bin(&track), ["UDF"]);
+        let mut fs = crate::open_udf_fs(&track).unwrap();
+        assert_eq!(fs.list_directory("/").unwrap()[0].name, "BIG.BIN");
+        track.sector_count = 299;
+        assert!(UdfFs::probe(&track).is_none());
+    }
+
+    #[test]
+    fn newest_intact_sparing_table_redirects_the_whole_packet() {
+        let (temp, iso) = damaged(|image| {
+            let lvd = &mut image[258 * BLOCK_SIZE..];
+            lvd[264] = 64;
+            lvd[268] = 1;
+            let map = &mut lvd[440..504];
+            map[..2].copy_from_slice(&[2, 64]);
+            map[5..28].copy_from_slice(b"*UDF Sparable Partition");
+            map[40] = 32;
+            map[42] = 2;
+            map[44] = 64;
+            map[48] = 32;
+            map[52] = 64;
+            for (seq, sector) in [(1, 32), (2, 64)] {
+                let table = &mut image[sector * BLOCK_SIZE..];
+                table[17..35].copy_from_slice(b"*UDF Sparing Table");
+                table[48] = 1;
+                table[52] = seq;
+                table[60] = if seq == 2 { 160 } else { 128 };
+                seal(table, sector as u32, 64);
+            }
+            image.copy_within(PARTITION_START * BLOCK_SIZE.., 160 * BLOCK_SIZE);
+            image[PARTITION_START * BLOCK_SIZE..].fill(0);
+        });
+        let output = temp.0.join("packet.bin");
+        extract(&iso, &output).unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), [0xa5; 4]);
+    }
+
     fn names(iso: &Path) -> (Vec<String>, bool) {
-        let mut udf = UdfFs::new(File::open(iso).unwrap(), 0, 0).unwrap();
+        let mut udf = crate::open_udf_fs(&crate::raw_data_track(iso)).unwrap();
         let (list, damage) = listing::watch(|| udf.list_directory("/").unwrap());
         (list.into_iter().map(|e| e.name).collect(), damage.is_some())
     }
@@ -1025,7 +1221,7 @@ mod tests {
         let temp = TempDir::create(&std::env::temp_dir()).unwrap();
         let iso = temp.0.join("large.iso");
         write_image(&iso, false, 4_620_158_976, &[descriptor(0, BLOCK_SIZE as u32, FIRST_DATA)], &[]);
-        let mut fs = UdfFs::new(File::open(&iso).unwrap(), 0, 0).unwrap();
+        let mut fs = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
         assert_eq!(fs.list_directory("/").unwrap()[0].size_bytes, 4_620_158_976);
     }
 
@@ -1177,7 +1373,7 @@ mod tests {
         crate::extract_single_file(image.clone(), format!("/{name}"), single.to_string_lossy().into_owned(), Some("UDF 1.02".into())).unwrap();
         verify(&single, size, sha256);
 
-        let fs = UdfFs::new(File::open(image).unwrap(), 0, 0).unwrap();
+        let fs = crate::open_udf_fs(&crate::raw_data_track(Path::new(&image))).unwrap();
         let tree = output.0.join("tree");
         crate::extract_dir_tree(fs, &mut Default::default(), "/", &tree.to_string_lossy()).unwrap();
         for (name, size, sha256) in files {
@@ -1210,7 +1406,7 @@ mod tests {
         verify(&single);
         std::fs::remove_file(&single).unwrap();
 
-        let fs = UdfFs::new(File::open(image).unwrap(), 0, 0).unwrap();
+        let fs = crate::open_udf_fs(&crate::raw_data_track(Path::new(&image))).unwrap();
         let tree = output.0.join("tree");
         crate::extract_dir_tree(fs, &mut Default::default(), "/", &tree.to_string_lossy()).unwrap();
         verify(&tree.join(NAME));
