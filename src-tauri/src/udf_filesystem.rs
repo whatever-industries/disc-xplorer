@@ -362,7 +362,7 @@ impl UdfFs {
             return false;
         }
         let size = match tag {
-            TAG_FSD => 512,
+            TAG_FSD | TAG_TERM => 512,
             TAG_INDIRECT_ENTRY => 52,
             TAG_TERMINAL_ENTRY => 36,
             TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY => {
@@ -875,8 +875,74 @@ impl UdfFs {
         }
     }
 
+    fn file_set_extent_end(&self, lbn: u64, length: u32) -> Result<u64, String> {
+        // A recorded long_ad uses the low 30 bits for a whole number of blocks.
+        let bytes = u64::from(length);
+        let end = lbn + bytes / SECTOR_LOGICAL;
+        if length == 0 || length >> 30 != 0 || !bytes.is_multiple_of(SECTOR_LOGICAL)
+            || end > self.partition_blocks
+        {
+            return Err(format!("UDF: invalid file set extent at block {lbn}"));
+        }
+        Ok(end)
+    }
+
+    // UDF §2.3.2 and ECMA-167 Part 4 §8.3.1. On WORM, choose the highest
+    // file set number, then its highest descriptor number. A link ends its
+    // extent immediately, even when there are trailing blocks.
+    fn default_file_set(&mut self, mut lbn: u64, part_ref: u16, length: u32) -> Result<[u8; 2048], String> {
+        let mut end = self.file_set_extent_end(lbn, length)?;
+        let mut visited = HashSet::new();
+        let rank = |d: &[u8; 2048]| (le32(d, 40), le32(d, 44));
+        let mut best = None;
+        loop {
+            if visited.len() >= MAX_DESCRIPTOR_SECTORS as usize || !visited.insert(lbn) {
+                return Err("UDF: cyclic or excessive file set sequence".into());
+            }
+            let fsd = self.read_sector_for_part(lbn, part_ref)?;
+            if fsd.iter().all(|&b| b == 0) || Self::valid_descriptor(&fsd, lbn, TAG_TERM) {
+                break;
+            }
+            if !Self::valid_descriptor(&fsd, lbn, TAG_FSD) {
+                return Err(format!("UDF: damaged file set descriptor at block {lbn}"));
+            }
+            match best.as_ref() {
+                Some(prev) if rank(prev) > rank(&fsd) => {}
+                Some(prev) if rank(prev) == rank(&fsd) && prev[400..410] != fsd[400..410] => {
+                    return Err("UDF: conflicting file set roots".into());
+                }
+                _ => best = Some(fsd),
+            }
+
+            // NextExtent is a long_ad at byte 448. This reader maps one
+            // physical partition. Never reinterpret another map as that one.
+            let next_len = le32(&fsd, 448);
+            if next_len != 0 {
+                if le16(&fsd, 456) != part_ref {
+                    return Err("UDF: file set continuation on another partition".into());
+                }
+                lbn = u64::from(le32(&fsd, 452));
+                end = self.file_set_extent_end(lbn, next_len)?;
+            } else {
+                lbn += 1;
+                if lbn == end { break; }
+            }
+        }
+        let best = best.ok_or("UDF: empty file set sequence")?;
+        let root = le32(&best, 404);
+        if !matches!(le32(&best, 400), 2048 | 4096) || le16(&best, 408) != part_ref
+            || u64::from(root) >= self.partition_blocks
+            || self.read_file_entry(root, part_ref)?[27] != 4
+        {
+            return Err("UDF: invalid default file set root".into());
+        }
+        Ok(best)
+    }
+
     fn init(&mut self, avdp: &[u8; 2048]) -> Result<(), String> {
         let mut part_start: Option<u64> = None;
+        let mut write_once = false;
+        let mut fsd_length = 0;
         let mut fsd_lbn: Option<u32> = None;
         let mut fsd_part_ref: u16 = 0;
         let mut vol_name = String::new();
@@ -894,6 +960,7 @@ impl UdfFs {
                     TAG_TERM => break,
                     TAG_PD => {
                         // PartitionStartingLocation at offset 188 (ECMA-167 3/10.5)
+                        write_once = le32(&sec, 184) == 2;
                         part_start = Some(le32(&sec, 188) as u64);
                         self.partition_blocks = le32(&sec, 192) as u64;
                     }
@@ -904,6 +971,7 @@ impl UdfFs {
                             vol_name = cs0_to_string(&sec[84..84 + cs0_len]);
                         }
                         // LogicalVolumeContentsUse long_ad at offset 248: LBN at 252, PartRef at 256
+                        fsd_length = le32(&sec, 248);
                         fsd_lbn = Some(le32(&sec, 252));
                         fsd_part_ref = le16(&sec, 256);
                         // IntegritySequenceExtent at offset 432: length at 432, location at 436
@@ -984,18 +1052,27 @@ impl UdfFs {
         }
 
         // ── File Set Descriptor ───────────────────────────────────────────────────
-        // A wrong pointer can fail validation on both copies before the
-        // caller sees a tag. Still try the conventional location at block 0.
-        let mut read_fsd = |lbn| {
-            let sec = self.read_descriptor(lbn, fsd_part_ref, TAG_FSD)?;
-            if tag_id(&sec) != TAG_FSD {
-                return Err("UDF: File Set Descriptor not found".to_string());
+        // Only non-sequential write-once media can contain later file sets.
+        // On those discs block zero can be a valid but superseded archive.
+        let fsd = if write_once && self.vat_part_ref == u16::MAX {
+            if physical_ref != Some(fsd_part_ref) {
+                return Err("UDF: unsupported file set partition".into());
             }
-            Ok(sec)
-        };
-        let fsd = match read_fsd(fsd_lbn.into()) {
-            Err(_) if fsd_lbn != 0 => read_fsd(0)?,
-            result => result?,
+            self.default_file_set(fsd_lbn.into(), fsd_part_ref, fsd_length)?
+        } else {
+            // A wrong pointer can fail validation on both metadata copies.
+            // Still try the conventional location for a single file set.
+            let mut read_fsd = |lbn| {
+                let sec = self.read_descriptor(lbn, fsd_part_ref, TAG_FSD)?;
+                if tag_id(&sec) != TAG_FSD {
+                    return Err("UDF: File Set Descriptor not found".to_string());
+                }
+                Ok(sec)
+            };
+            match read_fsd(fsd_lbn.into()) {
+                Err(_) if fsd_lbn != 0 => read_fsd(0)?,
+                result => result?,
+            }
         };
 
         // RootDirectoryICB long_ad at offset 400: LBN at 404, PartRef at 408.
@@ -1259,6 +1336,128 @@ mod tests {
         block[4] = block[..16].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
     }
 
+    fn file_set(block: &mut [u8], lbn: u32, set: u32, revision: u32, root: u32) {
+        block[..2].copy_from_slice(&TAG_FSD.to_le_bytes());
+        block[40..44].copy_from_slice(&set.to_le_bytes());
+        block[44..48].copy_from_slice(&revision.to_le_bytes());
+        block[400..416].copy_from_slice(&descriptor(0, 2048, root));
+        seal(block, lbn, 512);
+    }
+
+    // Block zero is a plausible but stale fallback. The LVD points to 7..10.
+    // The link at 8 skips 9 and continues at 10..12. The winner is neither
+    // the last descriptor nor the one with the highest descriptor number.
+    fn file_sets(change: impl FnOnce(&mut [&mut [u8]])) -> (TempDir, std::path::PathBuf) {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let iso = temp.0.join("archive.iso");
+        write_image(&iso, false, 4, &[descriptor(0, 4, FIRST_DATA)], &[]);
+        let mut image = std::fs::read(&iso).unwrap();
+        image.resize((PARTITION_START + 14) * BLOCK_SIZE, 0);
+        image[257 * BLOCK_SIZE + 184] = 2; // write-once
+        image[257 * BLOCK_SIZE + 192] = 14;
+        let lvd = &mut image[258 * BLOCK_SIZE..];
+        lvd[248..264].copy_from_slice(&descriptor(0, 3 * 2048, 7));
+        lvd[264] = 6;
+        lvd[268] = 1;
+        lvd[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
+        let part = &mut image[PARTITION_START * BLOCK_SIZE..];
+        part.copy_within(BLOCK_SIZE..2 * BLOCK_SIZE, 12 * BLOCK_SIZE);
+        let mut b: Vec<_> = part.chunks_exact_mut(BLOCK_SIZE).collect();
+        b[1][215..218].copy_from_slice(b"OLD");
+        for n in [1, 12] {
+            b[n][27] = 4;
+            seal(&mut b[n][176..], n as u32, 48);
+            seal(b[n], n as u32, 224);
+        }
+        file_set(b[0], 0, 0, 0, 1);
+        file_set(b[7], 7, 0, 0, 1);
+        b[8][448..464].copy_from_slice(&descriptor(0, 4096, 10));
+        file_set(b[8], 8, 4, 1, 1);
+        file_set(b[9], 9, 9, 2, 1);
+        file_set(b[10], 10, 4, 3, 12);
+        file_set(b[11], 11, 2, 6, 1);
+        change(&mut b);
+        std::fs::write(&iso, image).unwrap();
+        (temp, iso)
+    }
+
+    #[test]
+    fn file_set_continuations_select_the_default_root() {
+        let (temp, iso) = file_sets(|_| {});
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+        let out = temp.0.join("latest");
+        extract(&iso, &out).unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), [0xa5; 4]);
+
+        // A read-only partition cannot contain a sequence of archive snapshots.
+        let mut image = std::fs::read(&iso).unwrap();
+        image[257 * BLOCK_SIZE + 184] = 1;
+        std::fs::write(&iso, image).unwrap();
+        assert_eq!(names(&iso), (vec!["OLD.BIN".into()], false));
+    }
+
+    #[test]
+    fn file_set_sequence_stops_at_blank_or_terminating_descriptor() {
+        for terminal in [false, true] {
+            let (_temp, iso) = file_sets(|b| {
+                b[8][448..464].fill(0);
+                file_set(b[8], 8, 0, 1, 12);
+                b[9].fill(0);
+                if terminal {
+                    b[9][..2].copy_from_slice(&TAG_TERM.to_le_bytes());
+                    seal(b[9], 9, 512);
+                }
+            });
+            assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+        }
+    }
+
+    #[test]
+    fn file_set_damage_never_reopens_the_first_archive() {
+        for case in 0..13 {
+            let (_temp, iso) = file_sets(|b| {
+                match case {
+                    0 => b[8][452] = 7, // cycle
+                    1 => b[8][452] = 13, // extent runs off the partition
+                    2 => b[8][456] = 1, // unknown partition
+                    3 => b[8][448] = 1, // fractional block
+                    4 => b[8][451] = 0x40, // unrecorded extent
+                    5 => b[10][404] ^= 1, // damaged CRC
+                    6 => seal(b[10], 8, 512), // wrong tag location
+                    7 => file_set(b[10], 10, 4, 3, 14), // root outside partition
+                    8 => { b[10][408] = 1; seal(b[10], 10, 512); }
+                    9 => b[11][..2].copy_from_slice(&TAG_TERM.to_le_bytes()), // bad terminator
+                    10 => file_set(b[11], 11, 4, 3, 1), // conflicting roots
+                    11 => file_set(b[10], 10, 4, 3, 2), // file instead of a directory
+                    _ => { b[10][403] = 0x40; seal(b[10], 10, 512); }
+                }
+                seal(b[8], 8, 512);
+            });
+            assert!(crate::open_udf_fs(&crate::raw_data_track(&iso)).is_err(), "case {case}");
+        }
+    }
+
+    #[test]
+    fn file_set_single_block_link_is_validated_before_following_it() {
+        let (_temp, iso) = file_sets(|b| {
+            b[7][448..464].copy_from_slice(&descriptor(0, 2048, 10));
+            seal(b[7], 7, 512);
+        });
+        let mut image = std::fs::read(&iso).unwrap();
+        image[258 * BLOCK_SIZE + 248..258 * BLOCK_SIZE + 264]
+            .copy_from_slice(&descriptor(0, 2048, 7));
+        std::fs::write(&iso, &image).unwrap();
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], false));
+
+        let first = (PARTITION_START + 7) * BLOCK_SIZE;
+        image[first + 448..first + 464].fill(0); // erased link, stale CRC
+        std::fs::write(&iso, &image).unwrap();
+        assert!(crate::open_udf_fs(&crate::raw_data_track(&iso)).is_err());
+        image[first..first + BLOCK_SIZE].fill(0);
+        std::fs::write(&iso, image).unwrap();
+        assert!(crate::open_udf_fs(&crate::raw_data_track(&iso)).is_err());
+    }
+
     fn strategy_entry(block: &mut [u8], lbn: u32, prior: u32, size: usize) {
         block[16..20].copy_from_slice(&prior.to_le_bytes());
         block[20..26].copy_from_slice(&[0, 16, 1, 0, 2, 0]);
@@ -1290,6 +1489,7 @@ mod tests {
         image[257 * BLOCK_SIZE + 184] = 2;
         image[257 * BLOCK_SIZE + 192] = 15;
         let lvd = &mut image[258 * BLOCK_SIZE..];
+        lvd[248..264].copy_from_slice(&descriptor(0, 2048, 0));
         lvd[264] = 6;
         lvd[268] = 1;
         lvd[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
@@ -1298,6 +1498,7 @@ mod tests {
         part.copy_within(2 * BLOCK_SIZE..3 * BLOCK_SIZE, 9 * BLOCK_SIZE);
         let mut b: Vec<_> = part.chunks_exact_mut(BLOCK_SIZE).collect();
         b[0][400..404].copy_from_slice(&4096u32.to_le_bytes());
+        seal(b[0], 0, 512);
         b[1][215..218].copy_from_slice(b"OLD");
         for (slot, prior) in [(1, 0), (7, 1)] {
             let dir = &mut b[slot];
