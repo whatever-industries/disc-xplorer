@@ -14,6 +14,8 @@ const TAG_LVID: u16 = 9;
 const TAG_FSD: u16 = 256;
 const TAG_FID: u16 = 257;
 const TAG_ALLOC_EXTENT: u16 = 258;
+const TAG_INDIRECT_ENTRY: u16 = 259;
+const TAG_TERMINAL_ENTRY: u16 = 260;
 const TAG_FILE_ENTRY: u16 = 261;
 const TAG_EXT_FILE_ENTRY: u16 = 266;
 const ALLOC_EXTENT_HEADER: usize = 24;
@@ -23,6 +25,7 @@ const FILE_TYPE_VAT: u8 = 248;
 // Limits that only a damaged disc reaches.
 const MAX_BAD_SECTORS: u32 = 16;
 const MAX_DIRECTORY: usize = 256 * 1024 * 1024;
+const MAX_ICB_REVISIONS: u32 = 1024;
 const MAX_DESCRIPTOR_SECTORS: u64 = 1024;
 
 type Extent = (Option<(u64, u16)>, u64);
@@ -312,10 +315,7 @@ impl UdfFs {
             };
             let result = fs.init(&anchor).and_then(|()| {
                 if lba != 256 {
-                    let root = fs.read_descriptor(fs.root_icb_lbn.into(), fs.root_icb_part_ref, TAG_FILE_ENTRY)?;
-                    if !matches!(tag_id(&root), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) {
-                        return Err("UDF: backup anchor has no root file entry".into());
-                    }
+                    fs.read_file_entry(fs.root_icb_lbn, fs.root_icb_part_ref)?;
                 }
                 Ok(fs)
             });
@@ -363,6 +363,8 @@ impl UdfFs {
         }
         let size = match tag {
             TAG_FSD => 512,
+            TAG_INDIRECT_ENTRY => 52,
+            TAG_TERMINAL_ENTRY => 36,
             TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY => {
                 let (_, _, ea, ad, base) = Self::fe_layout(sec);
                 base.saturating_add(le32(sec, ea) as usize).saturating_add(le32(sec, ad) as usize)
@@ -395,6 +397,63 @@ impl UdfFs {
             return self.read_metadata(lbn, Some(expected));
         }
         self.read_sector_for_part(lbn, part_ref)
+    }
+
+    // UDF §6.6. The FID always names the first ICB. In strategy 4096 each
+    // revision occupies two blocks, a direct entry and a slot for its link.
+    // Keep the original address for directory identity, but use the last
+    // revision for both path lookup and file data.
+    fn read_file_entry(&mut self, icb: u32, part_ref: u16) -> Result<[u8; 2048], String> {
+        let mut lbn = u64::from(icb);
+        let mut fe = self.read_descriptor(lbn, part_ref, TAG_FILE_ENTRY)?;
+        if !matches!(tag_id(&fe), TAG_FILE_ENTRY | TAG_EXT_FILE_ENTRY) {
+            return Err(format!("UDF: LBN {icb} has tag {}, expected file entry", tag_id(&fe)));
+        }
+        if le16(&fe, 20) != 4096 { return Ok(fe); }
+
+        let identity = |entry: &[u8; 2048]| {
+            let uid = if tag_id(entry) == TAG_EXT_FILE_ENTRY { 200 } else { 160 };
+            (entry[27], le64(entry, uid))
+        };
+        let original = identity(&fe);
+        // The count of preceding direct entries must increase at every hop.
+        // This rejects cycles without allocating a visited set.
+        for prior in 0..MAX_ICB_REVISIONS {
+            if !Self::valid_descriptor(&fe, lbn, TAG_FILE_ENTRY)
+                || !Self::valid_revision_tag(&fe, prior)
+                || identity(&fe) != original || lbn + 1 >= self.partition_blocks
+            {
+                return Err(format!("UDF: invalid file revision at block {lbn}"));
+            }
+            let link = self.read_sector_for_part(lbn + 1, part_ref)?;
+            if Self::icb_end(&link, lbn + 1) { return Ok(fe); }
+            // A long_ad must name a recorded pair in the same partition.
+            let next = u64::from(le32(&link, 40));
+            if !Self::valid_descriptor(&link, lbn + 1, TAG_INDIRECT_ENTRY)
+                || !Self::valid_revision_tag(&link, prior + 1) || link[27] != 3
+                || u64::from(le32(&link, 36)) != 2 * SECTOR_LOGICAL
+                || le16(&link, 44) != part_ref || next + 1 >= self.partition_blocks
+            {
+                return Err(format!("UDF: invalid indirect entry at block {}", lbn + 1));
+            }
+            let revision = self.read_sector_for_part(next, part_ref)?;
+            if Self::icb_end(&revision, next) { return Ok(fe); }
+            fe = revision;
+            lbn = next;
+        }
+        Err(format!("UDF: too many file revisions at block {icb}"))
+    }
+
+    fn valid_revision_tag(entry: &[u8; 2048], prior: u32) -> bool {
+        le32(entry, 16) == prior && le16(entry, 20) == 4096
+            && le16(entry, 22) == 1 && le16(entry, 24) == 2
+    }
+
+    // An unrecorded slot (zero-filled in images) or a terminal entry can
+    // end either side of a link. A read failure must never imply a blank.
+    fn icb_end(entry: &[u8; 2048], lbn: u64) -> bool {
+        entry.iter().all(|&b| b == 0)
+            || (Self::valid_descriptor(entry, lbn, TAG_TERMINAL_ENTRY) && entry[27] == 11)
     }
 
     fn read_sector_for_part(&mut self, lbn: u64, part_ref: u16) -> Result<[u8; 2048], String> {
@@ -946,11 +1005,7 @@ impl UdfFs {
     }
 
     fn list_dir_at(&mut self, icb_lbn: u32, part_ref: u16) -> Result<Vec<DiscEntry>, String> {
-        let fe = self.read_descriptor(icb_lbn as u64, part_ref, TAG_FILE_ENTRY)?;
-        let tag = tag_id(&fe);
-        if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
-            return Err(format!("UDF: LBN {icb_lbn} has tag {tag}, expected file entry"));
-        }
+        let fe = self.read_file_entry(icb_lbn, part_ref)?;
         let mut entries = Vec::new();
         for fid in self.read_fids(&fe, part_ref)? {
             let info = self.read_entry_info(fid.icb_lbn, fid.part_ref);
@@ -982,7 +1037,7 @@ impl UdfFs {
     }
 
     fn read_entry_info(&mut self, icb_lbn: u32, part_ref: u16) -> Result<(u64, String), String> {
-        let fe = self.read_descriptor(icb_lbn as u64, part_ref, TAG_FILE_ENTRY)?;
+        let fe = self.read_file_entry(icb_lbn, part_ref)?;
         // ECMA-167 Part 4 §§14.9 and 14.17. The extended entry inserts
         // an eight-byte Object Size after Information Length, before the dates.
         let modified = match tag_id(&fe) {
@@ -1005,11 +1060,7 @@ impl UdfFs {
     }
 
     fn find_in_dir(&mut self, dir_lbn: u32, dir_part_ref: u16, name: &str) -> Result<(u32, u16), String> {
-        let fe = self.read_descriptor(dir_lbn as u64, dir_part_ref, TAG_FILE_ENTRY)?;
-        let tag = tag_id(&fe);
-        if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
-            return Err(format!("UDF: '{name}' not found (not a directory)"));
-        }
+        let fe = self.read_file_entry(dir_lbn, dir_part_ref)?;
         if let Some(fid) = self.read_fids(&fe, dir_part_ref)?.into_iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
             return Ok((fid.icb_lbn, fid.part_ref));
         }
@@ -1078,11 +1129,7 @@ impl UdfFs {
 
     pub(crate) fn copy_file_to(&mut self, file_path: &str, dest: &mut dyn Write) -> Result<(), String> {
         let (lbn, part_ref) = self.resolve(file_path)?;
-        let fe = self.read_descriptor(lbn as u64, part_ref, TAG_FILE_ENTRY)?;
-        let tag = tag_id(&fe);
-        if tag != TAG_FILE_ENTRY && tag != TAG_EXT_FILE_ENTRY {
-            return Err(format!("UDF: '{file_path}' is not a file entry"));
-        }
+        let fe = self.read_file_entry(lbn, part_ref)?;
 
         if let Some((offset, size)) = self.oversized_bridge_extent(file_path, &fe, part_ref) {
             self.file.seek(SeekFrom::Start(offset)).map_err(|e| format!("UDF seek: {e}"))?;
@@ -1210,6 +1257,138 @@ mod tests {
         block[12..16].copy_from_slice(&location.to_le_bytes());
         block[4] = 0;
         block[4] = block[..16].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+    }
+
+    fn strategy_entry(block: &mut [u8], lbn: u32, prior: u32, size: usize) {
+        block[16..20].copy_from_slice(&prior.to_le_bytes());
+        block[20..26].copy_from_slice(&[0, 16, 1, 0, 2, 0]);
+        seal(block, lbn, size);
+    }
+
+    fn strategy_link(block: &mut [u8], lbn: u32, prior: u32, next: Option<u32>) {
+        block.fill(0);
+        if let Some(next) = next {
+            block[..2].copy_from_slice(&TAG_INDIRECT_ENTRY.to_le_bytes());
+            block[27] = 3;
+            block[36..52].copy_from_slice(&descriptor(0, 4096, next));
+            strategy_entry(block, lbn, prior, 52);
+        } else {
+            block[..2].copy_from_slice(&TAG_TERMINAL_ENTRY.to_le_bytes());
+            block[27] = 11;
+            strategy_entry(block, lbn, prior, 36);
+        }
+    }
+
+    // Root 1 -> 7 renames OLD.BIN to BIG.BIN. File 9 -> 11 changes the
+    // contents and length. Both directory records still point to block 9.
+    fn revisions(change: impl FnOnce(&mut [&mut [u8]])) -> (TempDir, std::path::PathBuf) {
+        let temp = TempDir::create(&std::env::temp_dir()).unwrap();
+        let iso = temp.0.join("revisions.iso");
+        write_image(&iso, false, 4, &[descriptor(0, 4, FIRST_DATA)], &[]);
+        let mut image = std::fs::read(&iso).unwrap();
+        image.resize((PARTITION_START + 15) * BLOCK_SIZE, 0);
+        image[257 * BLOCK_SIZE + 184] = 2;
+        image[257 * BLOCK_SIZE + 192] = 15;
+        let lvd = &mut image[258 * BLOCK_SIZE..];
+        lvd[264] = 6;
+        lvd[268] = 1;
+        lvd[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
+        let part = &mut image[PARTITION_START * BLOCK_SIZE..];
+        part.copy_within(BLOCK_SIZE..2 * BLOCK_SIZE, 7 * BLOCK_SIZE);
+        part.copy_within(2 * BLOCK_SIZE..3 * BLOCK_SIZE, 9 * BLOCK_SIZE);
+        let mut b: Vec<_> = part.chunks_exact_mut(BLOCK_SIZE).collect();
+        b[0][400..404].copy_from_slice(&4096u32.to_le_bytes());
+        b[1][215..218].copy_from_slice(b"OLD");
+        for (slot, prior) in [(1, 0), (7, 1)] {
+            let dir = &mut b[slot];
+            dir[27] = 4;
+            dir[196..212].copy_from_slice(&descriptor(0, 4096, 9));
+            seal(&mut dir[176..], slot as u32, 48);
+            strategy_entry(dir, slot as u32, prior, 224);
+        }
+        strategy_link(b[2], 2, 1, Some(7));
+        strategy_link(b[8], 8, 2, None);
+        strategy_entry(b[9], 9, 0, 184);
+        strategy_link(b[10], 10, 1, Some(11));
+        let last = &mut b[11];
+        last[..2].copy_from_slice(&TAG_EXT_FILE_ENTRY.to_le_bytes());
+        last[27] = 5;
+        last[56] = 3;
+        last[94..101].copy_from_slice(&[0xe8, 7, 5, 4, 3, 2, 1]);
+        last[212] = 8;
+        last[216..224].copy_from_slice(&descriptor(0, 3, SECOND_DATA)[..8]);
+        strategy_entry(last, 11, 1, 224);
+        strategy_link(b[12], 12, 2, None);
+        change(&mut b);
+        std::fs::write(&iso, image).unwrap();
+        (temp, iso)
+    }
+
+    #[test]
+    fn strategy_4096_follows_directory_and_file_revisions() {
+        for end in 0..4 {
+            let (temp, iso) = revisions(|b| match end {
+                0 => (),
+                1 => b[12].fill(0),
+                2 => strategy_link(b[12], 12, 2, Some(13)),
+                _ => {
+                    strategy_link(b[12], 12, 2, Some(13));
+                    strategy_link(b[13], 13, 2, None);
+                }
+            });
+            let mut fs = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
+            let entries = fs.list_directory("/").unwrap();
+            assert_eq!(entries[0].name, "BIG.BIN");
+            assert_eq!(entries[0].size_bytes, 3);
+            assert_eq!(entries[0].modified, "2024-05-04 03:02:01");
+            assert!(fs.copy_file_to("/OLD.BIN", &mut Vec::new()).is_err());
+            let out = temp.0.join("latest");
+            extract(&iso, &out).unwrap();
+            assert_eq!(std::fs::read(out).unwrap(), [0x5a; 3]);
+        }
+    }
+
+    #[test]
+    fn strategy_4096_broken_links_never_export_the_old_revision() {
+        for case in 0..17 {
+            let (temp, iso) = revisions(|b| match case {
+                0 => strategy_link(b[12], 12, 2, Some(9)), // cycle
+                1 => strategy_link(b[10], 10, 1, Some(14)), // no room for a pair
+                2 => b[10][40] ^= 1, // bad CRC
+                3 => seal(b[10], 8, 52), // wrong logical block
+                4 => { b[10][44] = 1; seal(b[10], 10, 52); }
+                5 => { b[10][37] = 8; seal(b[10], 10, 52); }
+                6 => { b[11][27] = 4; seal(b[11], 11, 224); }
+                7 => b[11][56] ^= 1,
+                8 => b[12][27] ^= 1,
+                9 => { b[11][200] = 1; seal(b[11], 11, 224); } // different UniqueID
+                10 => { b[11][22] = 2; seal(b[11], 11, 224); }
+                11 => { b[11][16] = 0; seal(b[11], 11, 224); }
+                12 => { b[10][27] = 5; seal(b[10], 10, 52); }
+                13 => { b[12].fill(0); b[12][2047] = 1; }
+                14 => strategy_link(b[10], 10, 0, Some(11)),
+                15 => { b[12][27] = 3; seal(b[12], 12, 36); }
+                _ => b[9][4] ^= 1,
+            });
+            assert_eq!(names(&iso), (vec!["BIG.BIN".into()], true), "case {case}");
+            let out = temp.0.join("existing");
+            std::fs::write(&out, b"keep").unwrap();
+            assert!(extract(&iso, &out).is_err(), "case {case}");
+            assert_eq!(std::fs::read(out).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn strategy_4096_missing_link_sector_is_not_a_blank_end() {
+        let (_temp, iso) = revisions(|_| {});
+        let image = std::fs::OpenOptions::new().write(true).open(&iso).unwrap();
+        image.set_len(((PARTITION_START + 12) * BLOCK_SIZE) as u64).unwrap();
+        drop(image);
+        assert_eq!(names(&iso), (vec!["BIG.BIN".into()], true));
+        let mut fs = crate::open_udf_fs(&crate::raw_data_track(&iso)).unwrap();
+        let mut data = Vec::new();
+        assert!(fs.copy_file_to("/BIG.BIN", &mut data).is_err());
+        assert!(data.is_empty());
     }
 
     #[test]
